@@ -1,47 +1,61 @@
-# 🚀 PrepMatrix — AI-Powered Placement Prep Engine
+# ⚡ PrepMatrix — AI Placement Prep & Adaptive Mock Interview Engine
 
-> **Autonomous technical placement preparation platform designed to parse resumes, analyze company job descriptions, compute semantic skill-gaps, and generate adaptive preparation insights using Node.js and Google Gemini.**
+> **Autonomous technical interview preparation platform powered by LangGraph, Qdrant Vector RAG, Google Gemini 3.8 Flash, and React.**
 
 ---
 
-## 🌟 Key Engineering Highlights
+## 🌟 Key Engineering Features
 
-* 🔐 **Enterprise-Grade Dual-Token Authentication:** 
-  - 15-minute Access Token + 7-day Rotating Refresh Token in `httpOnly`, `SameSite` secure cookies.
-  - Automated token-theft detection with a **15-second grace window** to safely handle concurrent frontend requests while instantly revoking compromised sessions on token replay.
-* 🛡️ **Cryptographic & Production Hardening:**
-  - Mitigated bcrypt's **72-byte silent truncation trap** by pre-hashing long refresh tokens using native Node.js `crypto` SHA-256.
-  - Zero-dependency **sliding-window rate limiter** to protect auth endpoints and email dispatch from brute-force and quota drainage.
-* 📄 **Zero-Disk-Write Ingestion Pipeline:**
-  - High-throughput PDF upload and parsing via in-memory `multer` buffer validation and `pdf-parse` (zero local disk persistence).
-* 🤖 **AI-Driven Skill Gap Analysis:**
-  - Uses **Google Gemini API** for structured schema extraction and semantic alignment between candidate profile and target company job descriptions.
+* 🧠 **Cyclic State Machine for Mock Interviews (LangGraph):**
+  - Stateful conversational loop asking targeted architectural & coding questions one after another.
+  - Generates dynamic follow-ups probing edge cases, concurrency, and trade-offs.
+* 📚 **Project-Grounded Vector RAG (LangChain + Qdrant):**
+  - Chunks candidate's uploaded resume projects and work history into vector embeddings.
+  - Dynamically retrieves specific architectural details so interview questions are anchored in the candidate's actual work.
+* 🎯 **Strict STAR Method Answer Scoring (Structured JSON):**
+  - Evaluates candidate answers across Situation, Task, Action, and Result (scores 0-10) with constructive recruiter feedback.
+* 🔍 **ATS Resume & Job Description Gap Matcher:**
+  - In-memory PDF parsing (zero disk leakage) and semantic comparison against target company Job Descriptions.
+  - Calculates 0-100 ATS pass score and identifies missing high-priority technical keywords.
+* 🔐 **Enterprise-Grade Dual-Token Authentication:**
+  - 15m Access Token + 7d Rotating Refresh Token in `httpOnly` secure cookies with 15s grace window token-theft protection.
+  - Bcrypt 72-byte truncation mitigation via SHA-256 pre-hashing.
 
 ---
 
 ## 🛠️ Tech Stack
 
-- **Runtime & Server:** Node.js, Express.js
-- **Database & ODM:** MongoDB Atlas, Mongoose 9
-- **Authentication & Security:** JWT (HS256 Locked), Bcrypt, Node.js Native Crypto
-- **AI & Evaluation:** Google Gemini API
-- **File Ingestion:** Multer (RAM Storage), PDF-Parse
-- **Communications:** Resend API (Transactional OTP verification)
+- **Frontend:** React 19, Vite, Vanilla CSS Design System, Lucide Icons, Canvas Confetti
+- **Backend Runtime:** Node.js, Express 5
+- **AI & Orchestration:** LangGraph, LangChain, Google Gemini 3.8 Flash / 3.5 Flash Lite
+- **Vector Database:** Qdrant (Docker Container on Port 6333)
+- **Primary Database:** MongoDB Atlas, Mongoose 9
+- **Authentication & Security:** JWT (HS256 Locked), Bcrypt, Node.js Native Crypto, Resend Email OTP
 
 ---
 
-## 📂 Project Architecture
+## 📂 Project Structure
 
 ```text
+PrepMatrix/
 ├── backend/
-│   ├── config/          # Database connection
-│   ├── controllers/     # Auth, User, and Resume controllers
-│   ├── middleware/      # verifyToken, Multer, Rate-limiters
-│   ├── models/          # User & Resume schemas
-│   ├── routes/          # Express REST API routes
-│   ├── utils/           # Email templates, helpers
-│   ├── .env.example     # Environment variable template
-│   ├── index.js         # Server entrypoint
+│   ├── config/              # MongoDB connection
+│   ├── controllers/         # Auth, Resume, and Interview controllers
+│   ├── middleware/          # verifyToken, Multer in-memory, Rate limiters
+│   ├── models/              # User, Resume, and Interview Mongoose models
+│   ├── routes/              # Express REST API routes
+│   ├── services/            # LangGraph StateGraph, Qdrant RAG, STAR Evaluator, ATS Scorer
+│   ├── utils/               # Email templates & helpers
+│   ├── docker-compose.yaml  # Local Qdrant container config
+│   ├── index.js             # Express server entrypoint
+│   └── package.json
+├── frontend/
+│   ├── src/
+│   │   ├── components/      # MockInterviewRoom, AtsMatcherRoom, ResumeVault, AuthModal, Navbar
+│   │   ├── services/        # Axios API client
+│   │   ├── App.jsx          # Root application container
+│   │   └── index.css        # Frosted glassmorphism design system
+│   ├── index.html
 │   └── package.json
 ├── .gitignore
 └── README.md
@@ -49,33 +63,27 @@
 
 ---
 
-## 🚀 Getting Started
+## 🚀 Quick Start Guide
 
-### 1. Clone Repository
+### 1. Start Qdrant Vector DB
 ```bash
-git clone https://github.com/Garvit1908/PrepMatrix.git
-cd PrepMatrix/backend
+cd backend
+docker compose up -d
 ```
+Qdrant Web Dashboard will be available at `http://localhost:6333/dashboard`.
 
-### 2. Install Dependencies
+### 2. Start Backend Server
 ```bash
+cd backend
 npm install
-```
-
-### 3. Setup Environment Variables
-Create a `.env` file inside the `backend` directory based on `.env.example`:
-```env
-PORT=3000
-MONGO_URI=your_mongodb_connection_uri
-ACCESS_TOKEN_SECRET=your_access_token_secret
-ACCESS_TOKEN_EXPIRY=15m
-REFRESH_TOKEN_SECRET=your_refresh_token_secret
-REFRESH_TOKEN_EXPIRY=7d
-RESEND_API_KEY=your_resend_api_key
-```
-
-### 4. Run Development Server
-```bash
 npm start
 ```
-Server will start on `http://localhost:3000`.
+Backend runs on `http://localhost:3000`.
+
+### 3. Start Frontend Client
+```bash
+cd frontend
+npm install
+npm run dev
+```
+Frontend runs on `http://localhost:5173`.
