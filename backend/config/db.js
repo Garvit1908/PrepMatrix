@@ -1,14 +1,24 @@
-const mongoose=require("mongoose");
+const mongoose = require("mongoose");
 require("dotenv").config();
 
-const dbconnect = async()=>{
-    try{
-        const connect =  mongoose.connect(process.env.MONGO_URI);
-        console.log(`db connected succefully`);
+const dbconnect = async () => {
+    try {
+        await mongoose.connect(process.env.MONGO_URI, {
+            serverSelectionTimeoutMS: 8000
+        });
+        console.log("MongoDB Atlas connected successfully");
+    } catch (err) {
+        console.error("MongoDB Atlas connection error:", err.message);
+        throw err;
     }
-    catch{
-        console.log(`error connecting database`);
-    }
-}
+};
 
-module.exports=dbconnect;
+mongoose.connection.on("error", (err) => {
+    console.error("Mongoose runtime connection error:", err.message);
+});
+
+mongoose.connection.on("disconnected", () => {
+    console.warn("Mongoose connection disconnected");
+});
+
+module.exports = dbconnect;

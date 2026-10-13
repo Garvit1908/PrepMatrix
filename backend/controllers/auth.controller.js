@@ -22,15 +22,19 @@ const validatePassword = (password) => {
     return null;
 };
 
-// Safe error message helper (prevents internal stack/system leaks in production)
+// Safe error message helper (prevents internal stack/system leaks in production while diagnosing database issues)
 const safeErrorMessage = (err, defaultMessage = "Something went wrong") => {
+    if (err && (err.name === 'MongooseServerSelectionError' || err.name === 'MongoNetworkError' || err.message?.includes('ECONNRESET') || err.message?.includes('whitelist') || err.message?.includes('buffering timed out'))) {
+        return "Database unreachable: MongoDB Atlas connection failed. Please ensure your current IP or VPN address is whitelisted in MongoDB Atlas Network Access (or set to 0.0.0.0/0).";
+    }
     return process.env.NODE_ENV === "production" ? defaultMessage : `${defaultMessage}: ${err.message}`;
 };
 
 exports.signup = async (req, res) => {
     let newUser = null;
     try {
-        const { username, email, password } = req.body;
+        const username = req.body.username || req.body.name;
+        const { email, password } = req.body;
 
         // 1. Validation
         if (!username || !email || !password) {
@@ -488,24 +492,37 @@ exports.refreshaccesstoken = async (req, res) => {
 };
 
 exports.logout = async (req, res) => {
+    const cookieOptions = {
+        httpOnly: true,
+        secure: process.env.NODE_ENV === "production",
+        sameSite: "strict"
+    };
+
     try {
-        // 1. Database me user ka refreshToken, previousRefreshToken aur grace window clear karo
-        await User.findByIdAndUpdate(req.user._id, {
-            $set: { 
-                refreshToken: null,
-                previousRefreshToken: null,
-                rotationGraceExpiresAt: null
+        // Attempt to extract user id from req.user or directly from token
+        let userId = req.user?._id;
+        if (!userId) {
+            const token = req.cookies?.accessToken || req.header("Authorization")?.replace("Bearer ", "");
+            if (token) {
+                try {
+                    const decoded = jwt.verify(token, process.env.ACCESS_TOKEN_SECRET, { algorithms: ["HS256"] });
+                    userId = decoded?.id;
+                } catch (e) {
+                    // Token expired or invalid, proceed with clearing cookies
+                }
             }
-        });
+        }
 
-        // 2. Wahi exact cookie options jo login me use kiye the:
-        const cookieOptions = {
-            httpOnly: true,
-            secure: process.env.NODE_ENV === "production",
-            sameSite: "strict"
-        };
+        if (userId) {
+            await User.findByIdAndUpdate(userId, {
+                $set: { 
+                    refreshToken: null,
+                    previousRefreshToken: null,
+                    rotationGraceExpiresAt: null
+                }
+            });
+        }
 
-        // 3. Browser se dono cookies clear karo
         return res
             .status(200)
             .clearCookie("accessToken", cookieOptions)
@@ -517,10 +534,14 @@ exports.logout = async (req, res) => {
 
     } catch (err) {
         console.error("Logout error:", err);
-        return res.status(500).json({
-            success: false,
-            message: safeErrorMessage(err, "Logout failed")
-        });
+        return res
+            .status(200)
+            .clearCookie("accessToken", cookieOptions)
+            .clearCookie("refreshToken", cookieOptions)
+            .json({
+                success: true,
+                message: "User logged out"
+            });
     }
 };
 
@@ -709,6 +730,7 @@ exports.googleLogin = async(req,res) =>{
         .json({
             success: true,
             message: "login successful",
+            accessToken,
             user: {
                 id: user._id,
                 username: user.username,
@@ -729,4 +751,78 @@ exports.googleLogin = async(req,res) =>{
             message: safeErrorMessage(err, "Google authentication failed")
         });
     }
-}
+};
+
+exports.updateProfile = async (req, res) => {
+    try {
+        const { username, targetRole, bio, githubUrl, linkedinUrl, skills } = req.body;
+        const updates = {};
+        if (username && username.trim()) updates.username = username.trim();
+        if (targetRole !== undefined) updates.targetRole = targetRole.trim();
+        if (bio !== undefined) updates.bio = bio.trim();
+        if (githubUrl !== undefined) updates.githubUrl = githubUrl.trim();
+        if (linkedinUrl !== undefined) updates.linkedinUrl = linkedinUrl.trim();
+        if (Array.isArray(skills)) updates.skills = skills.filter(Boolean).map(s => s.trim());
+
+        const user = await User.findByIdAndUpdate(req.user._id, updates, { new: true });
+        return res.status(200).json({
+            success: true,
+            message: "Profile updated successfully",
+            user
+        });
+    } catch (err) {
+        console.error("Update profile error:", err);
+        return res.status(500).json({
+            success: false,
+            message: safeErrorMessage(err, "Failed to update profile")
+        });
+    }
+};
+
+exports.changePassword = async (req, res) => {
+    try {
+        const { currentPassword, newPassword } = req.body;
+        if (!currentPassword || !newPassword) {
+            return res.status(400).json({
+                success: false,
+                message: "Current password and new password are required"
+            });
+        }
+        if (newPassword.length < 8) {
+            return res.status(400).json({
+                success: false,
+                message: "New password must be at least 8 characters"
+            });
+        }
+
+        const user = await User.findById(req.user._id).select("+password");
+        if (!user.password) {
+            return res.status(400).json({
+                success: false,
+                message: "This account was created with Google and does not use a password"
+            });
+        }
+
+        const isMatch = await user.comparePassword(currentPassword);
+        if (!isMatch) {
+            return res.status(400).json({
+                success: false,
+                message: "Current password is incorrect"
+            });
+        }
+
+        user.password = newPassword;
+        await user.save();
+
+        return res.status(200).json({
+            success: true,
+            message: "Password changed successfully"
+        });
+    } catch (err) {
+        console.error("Change password error:", err);
+        return res.status(500).json({
+            success: false,
+            message: safeErrorMessage(err, "Failed to change password")
+        });
+    }
+};

@@ -70,7 +70,26 @@ const Userschema = new mongoose.Schema({
     rotationGraceExpiresAt: {
         type: Date,
         select: false // 15-second grace window for concurrent frontend calls
-    }
+    },
+    targetRole: {
+        type: String,
+        default: "Full Stack Engineer"
+    },
+    bio: {
+        type: String,
+        default: ""
+    },
+    githubUrl: {
+        type: String,
+        default: ""
+    },
+    linkedinUrl: {
+        type: String,
+        default: ""
+    },
+    skills: [{
+        type: String
+    }]
 }, { timestamps: true })
 
 

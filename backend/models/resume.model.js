@@ -52,7 +52,7 @@ const Resumeschema = new mongoose.Schema({
             techStack: [String]
         }]
     },
-        atsScore: {
+    atsScore: {
         type: Number,
         default: 0,
         min: 0,
@@ -61,6 +61,23 @@ const Resumeschema = new mongoose.Schema({
     targetJobDescription: {
         type: String,
         default: null
+    },
+    atsAnalysis: {
+        matchGrade: String,
+        executiveSummary: String,
+        skillsAnalysis: {
+            matchedTechnicalSkills: [String],
+            missingTechnicalSkills: [String],
+            matchedToolsAndFrameworks: [String],
+            missingToolsAndFrameworks: [String]
+        },
+        experienceRelevanceScore: Number,
+        formattingAndKeywords: {
+            atsReadability: String,
+            actionVerbUsage: String
+        },
+        actionableRecommendations: [String],
+        analyzedAt: Date
     }
 },{ timestamps:true });
 

@@ -3,9 +3,19 @@ const router = express.Router();
 
 const verifytoken = require("../middleware/auth.middleware");
 const upload = require("../middleware/multer");
-const { uploadResume } = require("../controllers/resume.controller");
+const {
+    uploadResume,
+    getMyResumes,
+    getResumeById,
+    analyzeAtsScore,
+    deleteResume
+} = require("../controllers/resume.controller");
 
-// POST /api/v1/resume/upload
+// All routes require authentication
 router.post("/upload", verifytoken, upload.single("resume"), uploadResume);
+router.get("/my-resumes", verifytoken, getMyResumes);
+router.get("/:id", verifytoken, getResumeById);
+router.post("/:id/ats-score", verifytoken, analyzeAtsScore);
+router.delete("/:id", verifytoken, deleteResume);
 
 module.exports = router;

@@ -12,7 +12,9 @@ const {
     logout,
     forgotpassword, 
     resetpassword,
-    googleLogin
+    googleLogin,
+    updateProfile,
+    changePassword
 } = require("../controllers/auth.controller");
 
 const verifytoken = require("../middleware/auth.middleware");
@@ -28,8 +30,10 @@ router.post('/forgot-password', forgotPasswordLimiter, forgotpassword);
 router.post('/reset-password/:token', forgotPasswordLimiter, resetpassword);
 router.post('/google', googleLogin);
 
-// Protected Route (Sirf logged-in user hi access kar sakta hai!)
-router.post('/logout', verifytoken, logout);
+// Logout Route (Clears session tokens & cookies unconditionally)
+router.post('/logout', logout);
+
+// Protected Profile & Account Routes
 router.get("/me", verifytoken, (req, res) => {
     return res.status(200).json({
         success: true,
@@ -37,5 +41,7 @@ router.get("/me", verifytoken, (req, res) => {
         user: req.user
     });
 });
+router.put("/profile", verifytoken, updateProfile);
+router.put("/change-password", verifytoken, changePassword);
 
 module.exports = router;
