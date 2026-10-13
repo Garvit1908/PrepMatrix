@@ -1,0 +1,228 @@
+import React, { useState, useEffect } from 'react';
+import Navbar from './components/Navbar';
+import LandingPage from './components/LandingPage';
+import AuthModal from './components/AuthModal';
+import MockInterviewRoom from './components/MockInterviewRoom';
+import AtsMatcherRoom from './components/AtsMatcherRoom';
+import ResumeVault from './components/ResumeVault';
+import InterviewHistory from './components/InterviewHistory';
+import ProfileSection from './components/ProfileSection';
+import { authApi, resumeApi } from './services/api';
+import { Sparkles } from 'lucide-react';
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState('landing'); // 'landing' | 'interview' | 'ats' | 'resumes' | 'history'
+  const [user, setUser] = useState(null);
+  const [resumes, setResumes] = useState([]);
+  const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
+  const [authModalMode, setAuthModalMode] = useState('login');
+  const [authChecked, setAuthChecked] = useState(false);
+
+  // Check existing session
+  const checkAuth = async () => {
+    try {
+      const res = await authApi.getMe();
+      if (res.data?.success && res.data.user) {
+        setUser(res.data.user);
+      }
+    } catch (err) {
+      setUser(null);
+    } finally {
+      setAuthChecked(true);
+    }
+  };
+
+  // Fetch user's resumes
+  const fetchResumes = async () => {
+    if (!user) return;
+    try {
+      const res = await resumeApi.getMyResumes();
+      if (res.data?.success) {
+        setResumes(res.data.resumes || []);
+      }
+    } catch (err) {
+      console.warn('Failed to load resumes:', err);
+    }
+  };
+
+  useEffect(() => {
+    checkAuth();
+
+    // Re-verify session when page is restored from browser Back/Forward cache (bfcache)
+    const handlePageShow = (event) => {
+      if (event.persisted) {
+        checkAuth();
+      }
+    };
+    window.addEventListener('pageshow', handlePageShow);
+    return () => window.removeEventListener('pageshow', handlePageShow);
+  }, []);
+
+  useEffect(() => {
+    if (user) {
+      fetchResumes();
+    } else {
+      setResumes([]);
+    }
+  }, [user]);
+
+  const handleLogout = async () => {
+    try {
+      await authApi.logout();
+    } catch (e) {}
+    localStorage.removeItem('prepmatrix_token');
+    setUser(null);
+    setResumes([]);
+    setActiveTab('landing');
+  };
+
+  const handleOpenAuth = (mode = 'login') => {
+    setAuthModalMode(mode);
+    setIsAuthModalOpen(true);
+  };
+
+  return (
+    <div style={{ minHeight: '100vh', display: 'flex', flexDirection: 'column' }}>
+      
+      {/* Top Sticky Navbar */}
+      <Navbar
+        activeTab={activeTab}
+        setActiveTab={setActiveTab}
+        user={user}
+        onOpenAuth={handleOpenAuth}
+        onLogout={handleLogout}
+        onTryDemo={() => {
+          setActiveTab('landing');
+          setTimeout(() => {
+            document.getElementById('demo-section')?.scrollIntoView({ behavior: 'smooth' });
+          }, 80);
+        }}
+      />
+
+      {/* Active Tab View */}
+      <main style={{ flex: 1 }}>
+        {activeTab === 'landing' && (
+          <LandingPage
+            onLaunchInterview={() => setActiveTab('interview')}
+            onLaunchAts={() => setActiveTab('ats')}
+            onOpenAuth={handleOpenAuth}
+            user={user}
+          />
+        )}
+
+        {activeTab === 'interview' && (
+          <MockInterviewRoom
+            user={user}
+            resumes={resumes}
+            onRequireAuth={() => setIsAuthModalOpen(true)}
+            onRefreshResumes={fetchResumes}
+          />
+        )}
+
+        {activeTab === 'ats' && (
+          <AtsMatcherRoom
+            user={user}
+            onRequireAuth={() => setIsAuthModalOpen(true)}
+            onResumeUploaded={fetchResumes}
+          />
+        )}
+
+        {activeTab === 'resumes' && (
+          <ResumeVault
+            user={user}
+            resumes={resumes}
+            onRequireAuth={() => setIsAuthModalOpen(true)}
+            onRefreshResumes={fetchResumes}
+            onSelectForInterview={(id) => {
+              setActiveTab('interview');
+            }}
+            onSelectForAts={(id) => {
+              setActiveTab('ats');
+            }}
+            onOpenUpload={() => setActiveTab('ats')}
+          />
+        )}
+
+        {activeTab === 'history' && (
+          <InterviewHistory
+            user={user}
+            onRequireAuth={() => setIsAuthModalOpen(true)}
+            onLaunchNew={() => setActiveTab('interview')}
+          />
+        )}
+
+        {activeTab === 'profile' && (
+          <ProfileSection
+            user={user}
+            onUpdateUser={setUser}
+            resumes={resumes}
+            onNavigate={(tab) => setActiveTab(tab)}
+            onRequireAuth={() => setIsAuthModalOpen(true)}
+            onLogout={handleLogout}
+          />
+        )}
+      </main>
+
+      {/* Footer Matching Reference Site */}
+      <footer style={{
+        borderTop: '1px solid rgba(255, 255, 255, 0.06)',
+        padding: '3rem 0 2.5rem',
+        background: '#05070a',
+        color: '#64748b',
+        fontSize: '0.85rem'
+      }}>
+        <div className="container">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1.5rem', marginBottom: '2rem' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
+              <div style={{
+                width: '28px',
+                height: '28px',
+                borderRadius: '6px',
+                background: 'linear-gradient(135deg, #4f46e5, #6366f1)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center'
+              }}>
+                <Sparkles size={16} color="#fff" />
+              </div>
+              <span style={{ fontSize: '1.15rem', fontWeight: 800, letterSpacing: '-0.03em', color: '#fff' }}>
+                prepmatrix
+              </span>
+            </div>
+
+            <div style={{ display: 'flex', gap: '1.75rem', flexWrap: 'wrap' }}>
+              <button onClick={() => setActiveTab('landing')} className="btn-ghost" style={{ border: 'none', background: 'transparent', color: '#94a3b8', fontSize: '0.85rem', cursor: 'pointer' }}>How it works</button>
+              <button onClick={() => setActiveTab('ats')} className="btn-ghost" style={{ border: 'none', background: 'transparent', color: '#94a3b8', fontSize: '0.85rem', cursor: 'pointer' }}>ATS Scanner</button>
+              <button onClick={() => setActiveTab('interview')} className="btn-ghost" style={{ border: 'none', background: 'transparent', color: '#94a3b8', fontSize: '0.85rem', cursor: 'pointer' }}>Practice Room</button>
+              <button onClick={() => setActiveTab('resumes')} className="btn-ghost" style={{ border: 'none', background: 'transparent', color: '#94a3b8', fontSize: '0.85rem', cursor: 'pointer' }}>Resume Vault</button>
+              {user && (
+                <button onClick={() => setActiveTab('profile')} className="btn-ghost" style={{ border: 'none', background: 'transparent', color: '#94a3b8', fontSize: '0.85rem', cursor: 'pointer' }}>Candidate Profile</button>
+              )}
+            </div>
+          </div>
+
+          <div style={{ borderTop: '1px solid rgba(255, 255, 255, 0.05)', paddingTop: '1.5rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem', fontSize: '0.78rem' }}>
+            <div>
+              © 2026 PrepMatrix. Engineered for high-impact technical careers.
+            </div>
+            <div style={{ color: '#475569' }}>
+              Autonomous Technical Placement & AI Interview Engine
+            </div>
+          </div>
+        </div>
+      </footer>
+
+      {/* Auth Modal */}
+      <AuthModal
+        isOpen={isAuthModalOpen}
+        initialMode={authModalMode}
+        onClose={() => setIsAuthModalOpen(false)}
+        onAuthSuccess={(loggedInUser) => {
+          setUser(loggedInUser);
+          fetchResumes();
+        }}
+      />
+
+    </div>
+  );
+}
