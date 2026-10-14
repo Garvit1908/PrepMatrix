@@ -1,6 +1,5 @@
 # ⚡ PrepMatrix — AI Placement Prep & Adaptive Mock Interview Engine
 
-> **Autonomous technical interview preparation platform powered by LangGraph, Qdrant Vector RAG, Google Gemini 3.8 Flash, and React.**
 
 ---
 
