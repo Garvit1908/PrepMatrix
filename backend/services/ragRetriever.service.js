@@ -1,5 +1,6 @@
 const { retrieveProjectContext, searchGitHubCodeChunks } = require("./vectorStore.service");
 const { neutralizePromptInjection } = require("./secretRedactor.service");
+const { buildGitHubSourceUrl } = require("../utils/githubUrl");
 
 const DEFAULT_MAX_CHUNKS = Math.min(Math.max(Number(process.env.RAG_GITHUB_TOP_K) || 4, 1), 8);
 const DEFAULT_CONTEXT_CHAR_BUDGET = Number(process.env.RAG_CONTEXT_MAX_CHARS) || 9500;
@@ -16,6 +17,8 @@ const HIGH_VALUE_PATH_KEYWORDS = [
 function tokenize(text) {
     return new Set(
         String(text || "")
+            // Split camelCase identifiers so terms like verifyWebhookSignature match both full & sub-tokens
+            .replace(/([a-z])([A-Z])/g, "$1 $2")
             .toLowerCase()
             .replace(/[^a-z0-9_]+/g, " ")
             .split(" ")
@@ -33,24 +36,53 @@ function jaccardSimilarity(setA, setB) {
 }
 
 /**
- * Computes hybrid score blending semantic similarity with filename/symbol/keyword priority.
+ * Computes document-frequency map across the candidate chunk pool for IDF weighting.
  */
-function scoreCodeChunk(chunk, queryTokens) {
+function buildDocumentFrequencyMap(chunks) {
+    const df = new Map();
+    for (const chunk of chunks) {
+        const meta = chunk.metadata || {};
+        const docTokens = tokenize(`${meta.filePath || ""} ${meta.functionName || ""} ${chunk.content || ""}`);
+        for (const token of docTokens) {
+            df.set(token, (df.get(token) || 0) + 1);
+        }
+    }
+    return df;
+}
+
+/**
+ * Computes hybrid score blending semantic vector similarity with IDF-weighted
+ * filename, symbol, and keyword matching so rare code identifiers rank above common terms.
+ */
+function scoreCodeChunk(chunk, queryTokens, dfMap = null, totalDocs = 1) {
     const baseSemantic = Number(chunk.score) || 0;
     const filePathLower = String(chunk.metadata?.filePath || "").toLowerCase();
-    const symbolLower = String(chunk.metadata?.functionName || "").toLowerCase();
-    const contentLower = String(chunk.content || "").toLowerCase();
+    const filePathTokens = tokenize(chunk.metadata?.filePath || "");
+    const symbolTokens = tokenize(chunk.metadata?.functionName || "");
+    const contentTokens = tokenize(chunk.content || "");
+
+    const normDivisor = Math.max(Math.log(1 + Math.max(totalDocs, 1)), 1);
 
     let keywordBoost = 0;
     for (const token of queryTokens) {
-        if (filePathLower.includes(token)) keywordBoost += 0.08;
-        if (symbolLower.includes(token)) keywordBoost += 0.1;
-        else if (contentLower.includes(token)) keywordBoost += 0.025;
+        const docFreq = dfMap ? dfMap.get(token) || 0 : 0;
+        // IDF weight normalized to ~[0.4, 1.0+] when dfMap is present; 1.0 fallback otherwise
+        const idfWeight = dfMap
+            ? Math.log(1 + Math.max(totalDocs, 1) / (docFreq || 1)) / normDivisor
+            : 1;
+
+        if (symbolTokens.has(token) || String(chunk.metadata?.functionName || "").toLowerCase().includes(token)) {
+            keywordBoost += 0.1 * idfWeight;
+        } else if (filePathTokens.has(token) || filePathLower.includes(token)) {
+            keywordBoost += 0.08 * idfWeight;
+        } else if (contentTokens.has(token)) {
+            keywordBoost += 0.025 * idfWeight;
+        }
     }
 
     const archBoost = HIGH_VALUE_PATH_KEYWORDS.some((kw) => filePathLower.includes(kw)) ? 0.07 : 0;
 
-    return baseSemantic + Math.min(keywordBoost, 0.35) + archBoost;
+    return baseSemantic + Math.min(keywordBoost, 0.4) + archBoost;
 }
 
 /**
@@ -140,8 +172,9 @@ async function retrieveHybridContext({
                 limit: Math.max(topK * 3, 12)
             });
 
+            const dfMap = buildDocumentFrequencyMap(rawChunks);
             const scored = rawChunks
-                .map((c) => ({ ...c, hybridScore: scoreCodeChunk(c, queryTokens) }))
+                .map((c) => ({ ...c, hybridScore: scoreCodeChunk(c, queryTokens, dfMap, rawChunks.length) }))
                 .sort((a, b) => b.hybridScore - a.hybridScore);
 
             githubChunks = deduplicateChunks(scored).slice(0, topK);
@@ -198,6 +231,14 @@ async function retrieveHybridContext({
             startLine: meta.startLine || 1,
             endLine: meta.endLine || 1,
             commitSha: meta.commitSha || "",
+            url: buildGitHubSourceUrl({
+                repositoryOwner: meta.repositoryOwner,
+                repositoryName: meta.repositoryName,
+                commitSha: meta.commitSha,
+                filePath: meta.filePath,
+                startLine: meta.startLine,
+                endLine: meta.endLine
+            }),
             language: meta.language || "text",
             snippet: (chunk.snippet || "").slice(0, 700)
         });
@@ -221,6 +262,7 @@ async function retrieveHybridContext({
 module.exports = {
     retrieveHybridContext,
     buildRetrievalQuery,
+    buildDocumentFrequencyMap,
     scoreCodeChunk,
     deduplicateChunks
 };

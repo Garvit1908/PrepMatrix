@@ -234,11 +234,26 @@ Generate Question ${state.turnCount + 1}:`;
 
         const nextTurnCount = state.turnCount + 1;
 
-        // Pause graph execution here until the candidate submits an answer via Command({ resume })
+        return {
+            currentQuestion: questionText,
+            turnCount: nextTurnCount,
+            askedQuestions: [questionText],
+            coveredTopics: [state.currentTopic],
+            tokenUsage: totalUsage
+        };
+    }
+
+    /**
+     * Durable HITL Pause Gate (pure, zero side effects).
+     * Because LangGraph restarts the interrupted node from line 1 on Command({ resume }),
+     * isolating interrupt() here ensures generateQuestion is NEVER re-executed on resume,
+     * preventing duplicate Gemini API calls, extra token burn, and question/evaluation drift.
+     */
+    async function awaitCandidateAnswer(state) {
         const resumedAnswer = interrupt({
             type: "await_candidate_answer",
-            turnNumber: nextTurnCount,
-            question: questionText,
+            turnNumber: state.turnCount,
+            question: state.currentQuestion,
             topicOrProject: state.currentTopic,
             questionType: state.questionType,
             difficulty: state.difficulty,
@@ -247,12 +262,10 @@ Generate Question ${state.turnCount + 1}:`;
         });
 
         return {
-            currentQuestion: questionText,
-            turnCount: nextTurnCount,
-            latestAnswer: typeof resumedAnswer === "string" ? resumedAnswer : resumedAnswer?.answer || "",
-            askedQuestions: [questionText],
-            coveredTopics: [state.currentTopic],
-            tokenUsage: totalUsage
+            latestAnswer:
+                typeof resumedAnswer === "string"
+                    ? resumedAnswer
+                    : resumedAnswer?.answer || ""
         };
     }
 
@@ -410,6 +423,7 @@ Generate Question ${state.turnCount + 1}:`;
         prepareInterviewContext,
         retrieveContext,
         generateQuestion,
+        awaitCandidateAnswer,
         evaluateAnswerNode,
         determineNextTopic,
         generateReport,
@@ -418,8 +432,8 @@ Generate Question ${state.turnCount + 1}:`;
 }
 
 /**
- * Builds and compiles the real 6-node LangGraph StateGraph with human-in-the-loop pause/resume
- * and persistent checkpointing.
+ * Builds and compiles the 6-node LangGraph StateGraph plus a pure `awaitCandidateAnswer`
+ * interrupt gate so resuming never re-executes chargeable question generation.
  */
 function buildInterviewGraph({ checkpointer = null, deps = {} } = {}) {
     const nodes = createGraphNodes(deps);
@@ -428,6 +442,7 @@ function buildInterviewGraph({ checkpointer = null, deps = {} } = {}) {
         .addNode("prepareInterviewContext", nodes.prepareInterviewContext)
         .addNode("retrieveContext", nodes.retrieveContext)
         .addNode("generateQuestion", nodes.generateQuestion)
+        .addNode("awaitCandidateAnswer", nodes.awaitCandidateAnswer)
         .addNode("evaluateAnswer", nodes.evaluateAnswerNode)
         .addNode("determineNextTopic", nodes.determineNextTopic)
         .addNode("generateReport", nodes.generateReport)
@@ -435,7 +450,8 @@ function buildInterviewGraph({ checkpointer = null, deps = {} } = {}) {
         .addEdge(START, "prepareInterviewContext")
         .addEdge("prepareInterviewContext", "retrieveContext")
         .addEdge("retrieveContext", "generateQuestion")
-        .addEdge("generateQuestion", "evaluateAnswer")
+        .addEdge("generateQuestion", "awaitCandidateAnswer")
+        .addEdge("awaitCandidateAnswer", "evaluateAnswer")
         .addEdge("evaluateAnswer", "determineNextTopic")
         .addConditionalEdges("determineNextTopic", nodes.routeAfterTopic, {
             retrieveContext: "retrieveContext",
