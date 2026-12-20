@@ -22,10 +22,24 @@ const validatePassword = (password) => {
     return null;
 };
 
-// Safe error message helper (prevents internal stack/system leaks in production while diagnosing database issues)
+// Cross-domain safe cookie options:
+// Production (separate frontend/backend domains over HTTPS) requires sameSite: "none" + secure: true
+// Development (localhost HTTP) uses sameSite: "lax" + secure: false
+const getCookieOptions = () => {
+    const isProd = process.env.NODE_ENV === "production";
+    return {
+        httpOnly: true,
+        secure: isProd,
+        sameSite: isProd ? "none" : "lax"
+    };
+};
+
+// Safe error message helper (prevents internal stack/system leaks in production while diagnosing database issues in dev)
 const safeErrorMessage = (err, defaultMessage = "Something went wrong") => {
     if (err && (err.name === 'MongooseServerSelectionError' || err.name === 'MongoNetworkError' || err.message?.includes('ECONNRESET') || err.message?.includes('whitelist') || err.message?.includes('buffering timed out'))) {
-        return "Database unreachable: MongoDB Atlas connection failed. Please ensure your current IP or VPN address is whitelisted in MongoDB Atlas Network Access (or set to 0.0.0.0/0).";
+        return process.env.NODE_ENV === "production"
+            ? "Service temporarily unavailable. Please try again shortly."
+            : "Database unreachable: MongoDB Atlas connection failed. Please ensure your current IP or VPN address is whitelisted in MongoDB Atlas Network Access (or set to 0.0.0.0/0).";
     }
     return process.env.NODE_ENV === "production" ? defaultMessage : `${defaultMessage}: ${err.message}`;
 };
@@ -211,11 +225,7 @@ exports.verifyEmailOtp = async (req, res) => {
         user.refreshToken = hashToken(refreshToken);
         await user.save({ validateBeforeSave: false });
 
-        const cookieOptions = {
-            httpOnly: true,
-            secure: process.env.NODE_ENV === "production",
-            sameSite: "strict"
-        };
+        const cookieOptions = getCookieOptions();
 
         return res
             .status(200)
@@ -351,11 +361,7 @@ exports.login = async (req, res) => {
         isuserexist.refreshToken = hashToken(refreshToken);
         await isuserexist.save();
 
-        const cookieOptions = {
-            httpOnly: true,
-            secure: process.env.NODE_ENV === "production",
-            sameSite: "strict"
-        };
+        const cookieOptions = getCookieOptions();
 
         return res
             .status(200)
@@ -407,11 +413,7 @@ exports.refreshaccesstoken = async (req, res) => {
         }
 
         const hashedIncomingToken = hashToken(incomingRefreshToken);
-        const cookieOptions = {
-            httpOnly: true,
-            secure: process.env.NODE_ENV === "production",
-            sameSite: "strict"
-        };
+        const cookieOptions = getCookieOptions();
 
         // Fix 1 Logic:
         // Scenario A: Request matches current active token -> Normal rotation
@@ -492,11 +494,7 @@ exports.refreshaccesstoken = async (req, res) => {
 };
 
 exports.logout = async (req, res) => {
-    const cookieOptions = {
-        httpOnly: true,
-        secure: process.env.NODE_ENV === "production",
-        sameSite: "strict"
-    };
+    const cookieOptions = getCookieOptions();
 
     try {
         // Attempt to extract user id from req.user or directly from token
@@ -545,43 +543,47 @@ exports.logout = async (req, res) => {
     }
 };
 
-exports.forgotpassword = async(req,res) =>{
-    try{
+exports.forgotpassword = async (req, res) => {
+    let user = null;
+    try {
         const { email } = req.body;
 
-    //validate email
-    if(!email){
-        return res.status(400).json({
-            success:false,
-            message:"Email Required"
-        })
-    }
+        //validate email
+        if (!email) {
+            return res.status(400).json({
+                success: false,
+                message: "Email Required"
+            });
+        }
 
-    const normalizedEmail = email.trim().toLowerCase();
-    
-    //check if user exists ot not
-    const user = await User.findOne({ email: normalizedEmail });
-    if(!user){
-        return res.status(404).json({
-            success:false,
-            message:"user not found"
-        })
-    }
+        const normalizedEmail = email.trim().toLowerCase();
 
-    // token generate karo 
-    const resetToken=user.getResetPasswordToken();
+        //check if user exists or not
+        user = await User.findOne({ email: normalizedEmail });
+        if (!user) {
+            return res.status(404).json({
+                success: false,
+                message: "user not found"
+            });
+        }
 
-    // User document save karo
-    await user.save({ validateBeforeSave: false });
+        // token generate karo 
+        const resetToken = user.getResetPasswordToken();
 
-    const resetUrl = `${req.protocol}://${req.get("host")}/api/v1/auth/reset-password/${resetToken}`;
-    const messageHtml = getPasswordResetTemplate(user.username, resetUrl);
+        // User document save karo
+        await user.save({ validateBeforeSave: false });
 
-    await sendEmail({
-        to: user.email,
-        subject: "PrepMatrix - Password Reset Request (Expires in 10 mins)",
-        html: messageHtml
-    });
+        const primaryClientUrl = (process.env.CLIENT_URL || "").split(",")[0].trim().replace(/\/+$/, "");
+        const resetUrl = primaryClientUrl
+            ? `${primaryClientUrl}/reset-password/${resetToken}`
+            : `${req.protocol}://${req.get("host")}/api/v1/auth/reset-password/${resetToken}`;
+        const messageHtml = getPasswordResetTemplate(user.username, resetUrl);
+
+        await sendEmail({
+            to: user.email,
+            subject: "PrepMatrix - Password Reset Request (Expires in 10 mins)",
+            html: messageHtml
+        });
 
         return res.status(200).json({
             success: true,
@@ -592,18 +594,18 @@ exports.forgotpassword = async(req,res) =>{
         console.error("Forgot password error:", err);
 
         // Safety: Agar user exist karta tha tabhi rollback karo
-        if (typeof user !== "undefined" && user) {
+        if (user) {
             user.resetPasswordToken = undefined;
             user.resetPasswordExpire = undefined;
             await user.save({ validateBeforeSave: false });
         }
-        
+
         return res.status(500).json({
             success: false,
             message: safeErrorMessage(err, "Forgot password failed. Please try again later.")
         });
     }
-}
+};
 
 exports.resetpassword = async(req,res) =>{
     try{
@@ -717,11 +719,7 @@ exports.googleLogin = async(req,res) =>{
         user.refreshToken = hashToken(refreshToken);
         await user.save();
 
-        const cookieOptions = {
-            httpOnly: true,
-            secure: process.env.NODE_ENV === "production",
-            sameSite: "strict"
-        };
+        const cookieOptions = getCookieOptions();
 
         return res
         .status(200)

@@ -75,6 +75,22 @@ export default function Navbar({ activeTab, setActiveTab, user, onOpenAuth, onLo
             Resume Vault
           </button>
 
+          <button
+            onClick={() => setActiveTab('repos')}
+            className="btn-ghost"
+            style={{ fontSize: '0.9rem', color: activeTab === 'repos' ? '#fff' : '#94a3b8', fontWeight: 500, cursor: 'pointer', border: 'none' }}
+          >
+            Repositories
+          </button>
+
+          <button
+            onClick={() => setActiveTab('history')}
+            className="btn-ghost"
+            style={{ fontSize: '0.9rem', color: activeTab === 'history' ? '#fff' : '#94a3b8', fontWeight: 500, cursor: 'pointer', border: 'none' }}
+          >
+            History
+          </button>
+
           {user && (
             <button
               onClick={() => setActiveTab('profile')}

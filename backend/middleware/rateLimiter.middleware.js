@@ -63,8 +63,25 @@ const forgotPasswordLimiter = createRateLimiter({
     message: "Too many password reset requests."
 });
 
+// 4. GitHub Repository Indexing Limiter (12 requests per 15 minutes)
+const repoLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 12,
+    message: "Too many repository indexing requests."
+});
+
+// 5. Interview Action Limiter (30 requests per 15 minutes)
+const interviewLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 30,
+    message: "Too many interview requests."
+});
+
 module.exports = {
+    createRateLimiter,
     authLimiter,
     otpLimiter,
-    forgotPasswordLimiter
+    forgotPasswordLimiter,
+    repoLimiter,
+    interviewLimiter
 };

@@ -5,15 +5,18 @@ import AuthModal from './components/AuthModal';
 import MockInterviewRoom from './components/MockInterviewRoom';
 import AtsMatcherRoom from './components/AtsMatcherRoom';
 import ResumeVault from './components/ResumeVault';
+import GitHubRepositories from './components/GitHubRepositories';
 import InterviewHistory from './components/InterviewHistory';
 import ProfileSection from './components/ProfileSection';
-import { authApi, resumeApi } from './services/api';
+import { authApi, resumeApi, repositoryApi } from './services/api';
 import { Sparkles } from 'lucide-react';
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState('landing'); // 'landing' | 'interview' | 'ats' | 'resumes' | 'history'
+  const [activeTab, setActiveTab] = useState('landing'); // 'landing' | 'interview' | 'ats' | 'resumes' | 'repos' | 'history'
   const [user, setUser] = useState(null);
   const [resumes, setResumes] = useState([]);
+  const [repositories, setRepositories] = useState([]);
+  const [detectedFromResumes, setDetectedFromResumes] = useState([]);
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
   const [authModalMode, setAuthModalMode] = useState('login');
   const [authChecked, setAuthChecked] = useState(false);
@@ -58,11 +61,28 @@ export default function App() {
     return () => window.removeEventListener('pageshow', handlePageShow);
   }, []);
 
+  // Fetch user's GitHub repositories + resume-detected links
+  const fetchRepositories = async () => {
+    if (!user) return;
+    try {
+      const res = await repositoryApi.list();
+      if (res.data?.success) {
+        setRepositories(res.data.repositories || []);
+        setDetectedFromResumes(res.data.detectedFromResumes || []);
+      }
+    } catch (err) {
+      console.warn('Failed to load repositories:', err);
+    }
+  };
+
   useEffect(() => {
     if (user) {
       fetchResumes();
+      fetchRepositories();
     } else {
       setResumes([]);
+      setRepositories([]);
+      setDetectedFromResumes([]);
     }
   }, [user]);
 
@@ -114,8 +134,10 @@ export default function App() {
           <MockInterviewRoom
             user={user}
             resumes={resumes}
+            repositories={repositories}
             onRequireAuth={() => setIsAuthModalOpen(true)}
             onRefreshResumes={fetchResumes}
+            onOpenRepos={() => setActiveTab('repos')}
           />
         )}
 
@@ -140,6 +162,18 @@ export default function App() {
               setActiveTab('ats');
             }}
             onOpenUpload={() => setActiveTab('ats')}
+          />
+        )}
+
+        {activeTab === 'repos' && (
+          <GitHubRepositories
+            user={user}
+            resumes={resumes}
+            repositories={repositories}
+            detectedFromResumes={detectedFromResumes}
+            onRefreshRepositories={fetchRepositories}
+            onRequireAuth={() => setIsAuthModalOpen(true)}
+            onStartCodeInterview={() => setActiveTab('interview')}
           />
         )}
 
