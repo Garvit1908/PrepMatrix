@@ -22,7 +22,8 @@ const startInterviewSchema = z.object({
 
 const submitAnswerSchema = z.object({
     interviewId: z.string().min(1),
-    answer: z.string().trim().min(1, "Non-empty answer is required").max(8000)
+    answer: z.string().trim().min(1, "Non-empty answer is required").max(8000),
+    turnNumber: z.coerce.number().int().min(1).optional()
 });
 
 function recomputeFinalReport(interview) {
@@ -232,7 +233,9 @@ const startInterview = async (req, res) => {
                         filePath: r.filePath,
                         functionName: r.functionName,
                         startLine: r.startLine,
-                        endLine: r.endLine
+                        endLine: r.endLine,
+                        commitSha: r.commitSha || "",
+                        url: r.url || ""
                     })),
                     question: qPayload.question
                 }
@@ -270,7 +273,7 @@ const submitAnswer = async (req, res) => {
             });
         }
 
-        const { interviewId, answer } = parsed.data;
+        const { interviewId, answer, turnNumber: requestedTurnNumber } = parsed.data;
         if (!mongoose.isValidObjectId(interviewId)) {
             return res.status(400).json({ success: false, message: "Invalid interviewId" });
         }
@@ -282,6 +285,12 @@ const submitAnswer = async (req, res) => {
         }
         if (existing.status === "completed") {
             return res.status(400).json({ success: false, message: "This interview session is already completed." });
+        }
+        if (requestedTurnNumber !== undefined && requestedTurnNumber !== existing.currentTurnIndex) {
+            return res.status(409).json({
+                success: false,
+                message: `Duplicate or stale submission for turn ${requestedTurnNumber}; active turn is ${existing.currentTurnIndex}.`
+            });
         }
 
         const turnNumber = existing.currentTurnIndex;
@@ -406,7 +415,9 @@ const submitAnswer = async (req, res) => {
                     filePath: r.filePath,
                     functionName: r.functionName,
                     startLine: r.startLine,
-                    endLine: r.endLine
+                    endLine: r.endLine,
+                    commitSha: r.commitSha || "",
+                    url: r.url || ""
                 })),
                 question: nextPayload?.question || ""
             }

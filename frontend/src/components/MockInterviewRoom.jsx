@@ -14,7 +14,8 @@ import {
   RefreshCw,
   CheckCircle2,
   ChevronDown,
-  ChevronUp
+  ChevronUp,
+  ExternalLink
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import { interviewApi } from '../services/api';
@@ -147,7 +148,8 @@ export default function MockInterviewRoom({
     try {
       const res = await interviewApi.submitAnswer({
         interviewId: session.interviewId,
-        answer: answerToSubmit
+        answer: answerToSubmit,
+        turnNumber: session.currentTurn
       });
 
       if (res.data?.success) {
@@ -528,27 +530,42 @@ export default function MockInterviewRoom({
 
                         {item.sourceFiles?.length > 0 && (
                           <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem', marginTop: '0.85rem' }}>
-                            {item.sourceFiles.map((sf, sIdx) => (
-                              <span
-                                key={sIdx}
-                                style={{
-                                  display: 'inline-flex',
-                                  alignItems: 'center',
-                                  gap: '0.3rem',
-                                  fontSize: '0.72rem',
-                                  fontFamily: 'JetBrains Mono',
-                                  color: '#93c5fd',
-                                  background: 'rgba(56, 189, 248, 0.08)',
-                                  border: '1px solid rgba(56, 189, 248, 0.2)',
-                                  padding: '0.2rem 0.55rem',
-                                  borderRadius: '6px'
-                                }}
-                              >
-                                <FileCode2 size={12} />
-                                {sf.projectName ? `${sf.projectName}: ` : ''}{sf.filePath}
-                                {sf.startLine ? `:${sf.startLine}-${sf.endLine}` : ''}
-                              </span>
-                            ))}
+                            {item.sourceFiles.map((sf, sIdx) => {
+                              const label = `${sf.projectName ? `${sf.projectName}: ` : ''}${sf.filePath}${sf.startLine ? `:${sf.startLine}-${sf.endLine}` : ''}`;
+                              const safeUrl = typeof sf.url === 'string' && sf.url.startsWith('https://github.com/') ? sf.url : '';
+                              const pillStyle = {
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '0.3rem',
+                                fontSize: '0.72rem',
+                                fontFamily: 'JetBrains Mono',
+                                color: '#93c5fd',
+                                background: 'rgba(56, 189, 248, 0.08)',
+                                border: '1px solid rgba(56, 189, 248, 0.2)',
+                                padding: '0.2rem 0.55rem',
+                                borderRadius: '6px',
+                                textDecoration: 'none'
+                              };
+                              return safeUrl ? (
+                                <a
+                                  key={sIdx}
+                                  href={safeUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  style={pillStyle}
+                                  title={sf.commitSha ? `View on GitHub @ ${sf.commitSha.slice(0, 7)}` : 'View on GitHub'}
+                                >
+                                  <FileCode2 size={12} />
+                                  {label}
+                                  <ExternalLink size={11} />
+                                </a>
+                              ) : (
+                                <span key={sIdx} style={pillStyle}>
+                                  <FileCode2 size={12} />
+                                  {label}
+                                </span>
+                              );
+                            })}
                           </div>
                         )}
                       </div>
@@ -795,16 +812,35 @@ export default function MockInterviewRoom({
                               </button>
                               {expandedSnippet[t.turnNumber] && (
                                 <div style={{ display: 'flex', flexDirection: 'column', gap: '0.6rem', marginTop: '0.6rem' }}>
-                                  {t.sourceReferences.map((ref, rIdx) => (
-                                    <div key={rIdx} style={{ borderRadius: '8px', border: '1px solid rgba(56,189,248,0.18)', overflow: 'hidden' }}>
-                                      <div style={{ background: 'rgba(56,189,248,0.1)', padding: '0.35rem 0.7rem', fontSize: '0.72rem', fontFamily: 'JetBrains Mono', color: '#bae6fd' }}>
-                                        {ref.repositoryName} / {ref.filePath} ({ref.functionName}) L{ref.startLine}-{ref.endLine}
+                                  {t.sourceReferences.map((ref, rIdx) => {
+                                    const safeUrl = typeof ref.url === 'string' && ref.url.startsWith('https://github.com/') ? ref.url : '';
+                                    const headerText = `${ref.repositoryName} / ${ref.filePath} (${ref.functionName}) L${ref.startLine}-${ref.endLine}`;
+                                    return (
+                                      <div key={rIdx} style={{ borderRadius: '8px', border: '1px solid rgba(56,189,248,0.18)', overflow: 'hidden' }}>
+                                        <div style={{ background: 'rgba(56,189,248,0.1)', padding: '0.35rem 0.7rem', fontSize: '0.72rem', fontFamily: 'JetBrains Mono', color: '#bae6fd', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem' }}>
+                                          {safeUrl ? (
+                                            <a
+                                              href={safeUrl}
+                                              target="_blank"
+                                              rel="noopener noreferrer"
+                                              style={{ color: '#bae6fd', textDecoration: 'none', display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}
+                                            >
+                                              {headerText}
+                                              <ExternalLink size={11} />
+                                            </a>
+                                          ) : (
+                                            <span>{headerText}</span>
+                                          )}
+                                          {ref.commitSha && (
+                                            <span style={{ color: '#7dd3fc', opacity: 0.8 }}>@{ref.commitSha.slice(0, 7)}</span>
+                                          )}
+                                        </div>
+                                        <pre style={{ margin: 0, padding: '0.65rem', background: '#04060a', color: '#cbd5e1', fontSize: '0.74rem', overflowX: 'auto', fontFamily: 'JetBrains Mono' }}>
+                                          {ref.snippet}
+                                        </pre>
                                       </div>
-                                      <pre style={{ margin: 0, padding: '0.65rem', background: '#04060a', color: '#cbd5e1', fontSize: '0.74rem', overflowX: 'auto', fontFamily: 'JetBrains Mono' }}>
-                                        {ref.snippet}
-                                      </pre>
-                                    </div>
-                                  ))}
+                                    );
+                                  })}
                                 </div>
                               )}
                             </div>

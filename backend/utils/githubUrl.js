@@ -92,7 +92,41 @@ function extractGitHubUrlsFromText(text) {
     return results;
 }
 
+const COMMIT_SHA_REGEX = /^[a-f0-9]{40}$/i;
+
+/**
+ * Builds a strict, commit-pinned GitHub blob URL with #Lstart-Lend line anchors.
+ * Returns "" if any component is invalid so untrusted metadata cannot produce unsafe links.
+ */
+function buildGitHubSourceUrl({
+    repositoryOwner,
+    repositoryName,
+    commitSha,
+    filePath,
+    startLine,
+    endLine
+}) {
+    if (!repositoryOwner || !repositoryName || !commitSha || !filePath) return "";
+    if (!OWNER_REGEX.test(repositoryOwner) || !REPO_REGEX.test(repositoryName)) return "";
+    if (!COMMIT_SHA_REGEX.test(commitSha)) return "";
+
+    const normalizedPath = String(filePath).replace(/\\/g, "/").replace(/^\/+/, "");
+    if (!normalizedPath || normalizedPath.split("/").some((seg) => seg === ".." || seg === ".")) {
+        return "";
+    }
+
+    const encodedPath = normalizedPath.split("/").map(encodeURIComponent).join("/");
+    const base = `https://github.com/${encodeURIComponent(repositoryOwner)}/${encodeURIComponent(repositoryName)}/blob/${commitSha.toLowerCase()}/${encodedPath}`;
+
+    const start = Number.isInteger(Number(startLine)) && Number(startLine) >= 1 ? Number(startLine) : null;
+    const end = Number.isInteger(Number(endLine)) && Number(endLine) >= (start || 1) ? Number(endLine) : start;
+
+    if (!start) return base;
+    return end && end !== start ? `${base}#L${start}-L${end}` : `${base}#L${start}`;
+}
+
 module.exports = {
     parseGitHubRepoUrl,
-    extractGitHubUrlsFromText
+    extractGitHubUrlsFromText,
+    buildGitHubSourceUrl
 };

@@ -134,6 +134,9 @@ function isBinaryContent(bufferOrString) {
 
 function createHttpErrorMessage(err, context) {
     const status = err?.response?.status;
+    if ([301, 302, 303, 307, 308].includes(status)) {
+        return `${context}: GitHub API returned a redirect (${status}), which was blocked for security. Confirm the repository URL has not moved or been renamed.`;
+    }
     if (status === 404) return `${context}: Repository or resource not found (ensure it exists and is public).`;
     if (status === 403) {
         const remaining = err.response?.headers?.["x-ratelimit-remaining"];
@@ -153,11 +156,19 @@ async function requestWithRetry(httpClient, url, config, retries = 2) {
     let lastError;
     for (let attempt = 0; attempt <= retries; attempt += 1) {
         try {
-            return await httpClient.get(url, config);
+            const res = await httpClient.get(url, config);
+            // Some HTTP clients resolve 3xx instead of rejecting when maxRedirects: 0
+            if (res && [301, 302, 303, 307, 308].includes(res.status)) {
+                const redirectErr = new Error(`Redirect blocked (${res.status})`);
+                redirectErr.response = { status: res.status, headers: res.headers || {} };
+                throw redirectErr;
+            }
+            return res;
         } catch (err) {
             lastError = err;
             const status = err?.response?.status;
-            const retryable = status === 429 || status >= 500 || err.code === "ECONNABORTED";
+            const isRedirect = [301, 302, 303, 307, 308].includes(status);
+            const retryable = !isRedirect && (status === 429 || status >= 500 || err.code === "ECONNABORTED");
             if (!retryable || attempt === retries) {
                 throw err;
             }
@@ -199,7 +210,7 @@ async function fetchRepositorySnapshot({
     limitsOverride = {}
 }) {
     const limits = { ...getLimits(), ...limitsOverride };
-    const reqConfig = { headers: getHeaders(), timeout: limits.timeoutMs };
+    const reqConfig = { headers: getHeaders(), timeout: limits.timeoutMs, maxRedirects: 0 };
 
     // 1. Metadata
     let repoMeta;

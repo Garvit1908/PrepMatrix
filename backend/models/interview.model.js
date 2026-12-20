@@ -10,6 +10,7 @@ const SourceReferenceSchema = new mongoose.Schema(
         startLine: { type: Number, default: 1 },
         endLine: { type: Number, default: 1 },
         commitSha: { type: String, default: "" },
+        url: { type: String, default: "" },
         language: { type: String, default: "text" },
         snippet: { type: String, default: "" }
     },
