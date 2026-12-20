@@ -117,10 +117,16 @@ export default function InterviewHistory({ user, onRequireAuth, onLaunchNew }) {
                     <h3 style={{ fontSize: '1.1rem', fontWeight: 700, color: '#f8fafc', marginBottom: '0.25rem' }}>
                       {item.targetRole}
                     </h3>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', fontSize: '0.8rem', color: '#94a3b8' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', fontSize: '0.8rem', color: '#94a3b8', flexWrap: 'wrap' }}>
                       <span>{new Date(item.createdAt).toLocaleDateString()} at {new Date(item.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
                       <span>•</span>
                       <span>{item.maxTurns} Questions</span>
+                      {item.interviewMode && (
+                        <>
+                          <span>•</span>
+                          <span style={{ textTransform: 'capitalize', color: '#38bdf8' }}>{item.interviewMode} mode</span>
+                        </>
+                      )}
                     </div>
                   </div>
                 </div>

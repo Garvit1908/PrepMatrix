@@ -5,20 +5,52 @@
 
 ## 🌟 Key Engineering Features
 
-* 🧠 **Cyclic State Machine for Mock Interviews (LangGraph):**
-  - Stateful conversational loop asking targeted architectural & coding questions one after another.
-  - Generates dynamic follow-ups probing edge cases, concurrency, and trade-offs.
-* 📚 **Project-Grounded Vector RAG (LangChain + Qdrant):**
-  - Chunks candidate's uploaded resume projects and work history into vector embeddings.
-  - Dynamically retrieves specific architectural details so interview questions are anchored in the candidate's actual work.
-* 🎯 **Strict STAR Method Answer Scoring (Structured JSON):**
-  - Evaluates candidate answers across Situation, Task, Action, and Result (scores 0-10) with constructive recruiter feedback.
+* 🧠 **GitHub Repository-Based RAG (Alongside Resume RAG):**
+  - Connects public GitHub repositories via the REST API (in-memory, zero disk cloning, zero code execution).
+  - Secret detection & redaction prior to embedding/LLM calls, code-aware chunking preserving functions/classes/imports/line numbers, and incremental commit-SHA + file-hash re-indexing.
+  - Dedicated `prepmatrix_github_code` Qdrant collection with strict server-side `userId` + `repositoryId` metadata filters (fixed resume collection `prepmatrix_resumes` to filter server-side too).
+  - Hybrid semantic + filename/function-name/keyword retrieval with graceful fallback to resume RAG.
+* 🔄 **Six-Node Compiled LangGraph State Machine (`interrupt()` / `Command({ resume })`):**
+  - Nodes: `prepareInterviewContext` → `retrieveContext` → `generateQuestion` (pauses via `interrupt()`) → `evaluateAnswer` → `determineNextTopic` → conditional edge (`retrieveContext` or `generateReport`).
+  - Persistent MongoDB checkpointing (`GraphCheckpoint` + `MongoCheckpointSaver`) so sessions survive server restarts.
+  - Atomic duplicate-answer lock preventing concurrent submissions from advancing multiple turns.
+* 🎯 **Dual-Rubric Code-Grounded Evaluation (Zod Validated):**
+  - **Technical questions:** deterministic weighted backend score (`40%` correctness, `25%` implementation understanding, `20%` conceptual depth, `15%` clarity).
+  - **Behavioral questions:** STAR methodology (Situation, Task, Action, Result).
+  - Failed evaluations are marked `incomplete` with controlled retry (`POST /api/v1/interview/:id/retry-evaluation`) — never assigned fabricated default scores.
 * 🔍 **ATS Resume & Job Description Gap Matcher:**
   - In-memory PDF parsing (zero disk leakage) and semantic comparison against target company Job Descriptions.
   - Calculates 0-100 ATS pass score and identifies missing high-priority technical keywords.
-* 🔐 **Enterprise-Grade Dual-Token Authentication:**
+* 🔐 **Hardened Dual-Token Authentication:**
   - 15m Access Token + 7d Rotating Refresh Token in `httpOnly` secure cookies with 15s grace window token-theft protection.
-  - Bcrypt 72-byte truncation mitigation via SHA-256 pre-hashing.
+
+### New API Endpoints
+```text
+POST   /api/v1/repositories                 Connect public GitHub URL & queue async indexing
+GET    /api/v1/repositories                 List connected repos + URLs detected in resumes
+GET    /api/v1/repositories/:id             Get repository details (ownership checked)
+GET    /api/v1/repositories/:id/status      Poll indexing progress
+POST   /api/v1/repositories/:id/reindex     Incremental or forced re-index
+DELETE /api/v1/repositories/:id             Delete repo record & Qdrant vectors
+POST   /api/v1/interview/:id/retry-evaluation  Retry incomplete turn evaluation
+```
+
+`POST /api/v1/interview/start` now accepts `{ resumeId, repositoryIds, interviewMode, targetRole, difficulty, maxTurns }` (`interviewMode`: `"resume" | "github" | "combined"`, backward-compatible with resume-only calls).
+
+### Running Tests & Build
+```bash
+# Backend unit & integration tests (mocked external APIs — zero API credits used)
+cd backend && npm test
+
+# Frontend production build
+cd frontend && npm run build
+```
+
+### Known Limitations
+- Public GitHub repositories only (private repositories are rejected).
+- Indexing runs asynchronously in-process (`setImmediate`); use a persistent queue (e.g., BullMQ/Redis) for multi-instance deployments.
+- Rate limiting is in-memory per process.
+- Live MongoDB, Qdrant, GitHub API, and Gemini API verification requires real credentials in `backend/.env`.
 
 ---
 

@@ -82,7 +82,9 @@ const uploadResume = async (req, res) => {
         console.error("Resume Upload Error:", error);
         return res.status(500).json({
             success: false,
-            message: error.message || "Failed to process resume"
+            message: process.env.NODE_ENV === "production"
+                ? "Failed to process resume"
+                : (error.message || "Failed to process resume")
         });
     } finally {
         if (parser && typeof parser.destroy === "function") {
@@ -210,7 +212,9 @@ const analyzeAtsScore = async (req, res) => {
         console.error("ATS Score Analysis Error:", error);
         return res.status(500).json({
             success: false,
-            message: error.message || "Failed to calculate ATS score"
+            message: process.env.NODE_ENV === "production"
+                ? "Failed to calculate ATS score"
+                : (error.message || "Failed to calculate ATS score")
         });
     }
 };

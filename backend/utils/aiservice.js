@@ -1,6 +1,5 @@
 require("dotenv").config();
-const { response } = require("express");
-const OpenAI=require("openai");
+const OpenAI = require("openai");
 
 const client = new OpenAI({
     apiKey:process.env.GEMINI_API_KEY,
