@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import Navbar from './components/Navbar';
 import LandingPage from './components/LandingPage';
 import AuthModal from './components/AuthModal';
@@ -19,25 +19,21 @@ export default function App() {
   const [detectedFromResumes, setDetectedFromResumes] = useState([]);
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
   const [authModalMode, setAuthModalMode] = useState('login');
-  const [authChecked, setAuthChecked] = useState(false);
 
   // Check existing session
-  const checkAuth = async () => {
+  const checkAuth = useCallback(async () => {
     try {
       const res = await authApi.getMe();
       if (res.data?.success && res.data.user) {
         setUser(res.data.user);
       }
-    } catch (err) {
+    } catch {
       setUser(null);
-    } finally {
-      setAuthChecked(true);
     }
-  };
+  }, []);
 
   // Fetch user's resumes
-  const fetchResumes = async () => {
-    if (!user) return;
+  const fetchResumes = useCallback(async () => {
     try {
       const res = await resumeApi.getMyResumes();
       if (res.data?.success) {
@@ -46,24 +42,10 @@ export default function App() {
     } catch (err) {
       console.warn('Failed to load resumes:', err);
     }
-  };
-
-  useEffect(() => {
-    checkAuth();
-
-    // Re-verify session when page is restored from browser Back/Forward cache (bfcache)
-    const handlePageShow = (event) => {
-      if (event.persisted) {
-        checkAuth();
-      }
-    };
-    window.addEventListener('pageshow', handlePageShow);
-    return () => window.removeEventListener('pageshow', handlePageShow);
   }, []);
 
   // Fetch user's GitHub repositories + resume-detected links
-  const fetchRepositories = async () => {
-    if (!user) return;
+  const fetchRepositories = useCallback(async () => {
     try {
       const res = await repositoryApi.list();
       if (res.data?.success) {
@@ -73,26 +55,67 @@ export default function App() {
     } catch (err) {
       console.warn('Failed to load repositories:', err);
     }
-  };
+  }, []);
 
   useEffect(() => {
-    if (user) {
-      fetchResumes();
-      fetchRepositories();
-    } else {
-      setResumes([]);
-      setRepositories([]);
-      setDetectedFromResumes([]);
-    }
+    let active = true;
+    authApi
+      .getMe()
+      .then((res) => {
+        if (active && res.data?.success && res.data.user) {
+          setUser(res.data.user);
+        }
+      })
+      .catch(() => {
+        if (active) setUser(null);
+      });
+
+    // Re-verify session when page is restored from browser Back/Forward cache (bfcache)
+    const handlePageShow = (event) => {
+      if (event.persisted) {
+        checkAuth();
+      }
+    };
+    window.addEventListener('pageshow', handlePageShow);
+    return () => {
+      active = false;
+      window.removeEventListener('pageshow', handlePageShow);
+    };
+  }, [checkAuth]);
+
+  useEffect(() => {
+    if (!user) return undefined;
+    let active = true;
+    Promise.all([resumeApi.getMyResumes(), repositoryApi.list()])
+      .then(([resRes, repoRes]) => {
+        if (!active) return;
+        if (resRes.data?.success) {
+          setResumes(resRes.data.resumes || []);
+        }
+        if (repoRes.data?.success) {
+          setRepositories(repoRes.data.repositories || []);
+          setDetectedFromResumes(repoRes.data.detectedFromResumes || []);
+        }
+      })
+      .catch((err) => {
+        console.warn('Failed to hydrate workspace data:', err);
+      });
+    return () => {
+      active = false;
+    };
   }, [user]);
 
   const handleLogout = async () => {
     try {
       await authApi.logout();
-    } catch (e) {}
+    } catch {
+      // Clear local session state even if network logout fails
+    }
     localStorage.removeItem('prepmatrix_token');
     setUser(null);
     setResumes([]);
+    setRepositories([]);
+    setDetectedFromResumes([]);
     setActiveTab('landing');
   };
 
@@ -132,6 +155,7 @@ export default function App() {
 
         {activeTab === 'interview' && (
           <MockInterviewRoom
+            key={user ? (user._id || user.id || user.email) : 'anon'}
             user={user}
             resumes={resumes}
             repositories={repositories}
@@ -155,11 +179,8 @@ export default function App() {
             resumes={resumes}
             onRequireAuth={() => setIsAuthModalOpen(true)}
             onRefreshResumes={fetchResumes}
-            onSelectForInterview={(id) => {
+            onSelectForInterview={() => {
               setActiveTab('interview');
-            }}
-            onSelectForAts={(id) => {
-              setActiveTab('ats');
             }}
             onOpenUpload={() => setActiveTab('ats')}
           />
@@ -167,6 +188,7 @@ export default function App() {
 
         {activeTab === 'repos' && (
           <GitHubRepositories
+            key={user ? (user._id || user.id || user.email) : 'anon'}
             user={user}
             resumes={resumes}
             repositories={repositories}
@@ -248,12 +270,12 @@ export default function App() {
 
       {/* Auth Modal */}
       <AuthModal
+        key={isAuthModalOpen ? `auth-${authModalMode}` : 'auth-closed'}
         isOpen={isAuthModalOpen}
         initialMode={authModalMode}
         onClose={() => setIsAuthModalOpen(false)}
         onAuthSuccess={(loggedInUser) => {
           setUser(loggedInUser);
-          fetchResumes();
         }}
       />
 

@@ -188,13 +188,15 @@ async function retrieveHybridContext({
     if (githubChunks.length === 0 && wantGitHub && !resumeContext && resumeId) {
         const resumeFn = deps.retrieveProjectContext || retrieveProjectContext;
         resumeContext = await resumeFn(resumeId, query, parsedDataFallback, 2, userId);
-        contextSourceUsed = "fallback_resume";
+        contextSourceUsed = resumeContext ? "fallback_resume" : "unavailable";
     } else if (githubChunks.length > 0 && resumeContext) {
         contextSourceUsed = "combined";
     } else if (githubChunks.length > 0) {
         contextSourceUsed = "github";
-    } else {
+    } else if (resumeContext) {
         contextSourceUsed = githubFailed ? "fallback_resume" : "resume";
+    } else {
+        contextSourceUsed = "unavailable";
     }
 
     // Build bounded prompt context + structured source references

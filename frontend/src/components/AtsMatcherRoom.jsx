@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Sparkles, UploadCloud, FileText, CheckCircle2, XCircle, AlertCircle, ArrowRight, Loader2 } from 'lucide-react';
+import { Sparkles, UploadCloud, CheckCircle2, XCircle, AlertCircle, Loader2 } from 'lucide-react';
 import { resumeApi } from '../services/api';
 
 export default function AtsMatcherRoom({ user, onRequireAuth, onResumeUploaded }) {
@@ -241,7 +241,12 @@ export default function AtsMatcherRoom({ user, onRequireAuth, onResumeUploaded }
               <div style={{ background: 'rgba(15, 23, 42, 0.6)', padding: '1.25rem', borderRadius: '12px', border: '1px solid rgba(16, 185, 129, 0.2)' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '1rem', color: '#34d399', fontWeight: 700, fontSize: '0.9rem' }}>
                   <CheckCircle2 size={18} />
-                  <span>MATCHED TECHNICAL SKILLS ({analysisResult.skillsAnalysis?.matchedTechnicalSkills?.length || 0})</span>
+                  <span>
+                    MATCHED TECHNICAL SKILLS ({
+                      (analysisResult.skillsAnalysis?.matchedTechnicalSkills?.length || 0) +
+                      (analysisResult.skillsAnalysis?.matchedToolsAndFrameworks?.length || 0)
+                    })
+                  </span>
                 </div>
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem' }}>
                   {analysisResult.skillsAnalysis?.matchedTechnicalSkills?.map((skill, i) => (
@@ -261,7 +266,12 @@ export default function AtsMatcherRoom({ user, onRequireAuth, onResumeUploaded }
               <div style={{ background: 'rgba(15, 23, 42, 0.6)', padding: '1.25rem', borderRadius: '12px', border: '1px solid rgba(244, 63, 94, 0.2)' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '1rem', color: '#fb7185', fontWeight: 700, fontSize: '0.9rem' }}>
                   <XCircle size={18} />
-                  <span>MISSING HIGH-PRIORITY KEYWORDS ({analysisResult.skillsAnalysis?.missingTechnicalSkills?.length || 0})</span>
+                  <span>
+                    MISSING HIGH-PRIORITY KEYWORDS ({
+                      (analysisResult.skillsAnalysis?.missingTechnicalSkills?.length || 0) +
+                      (analysisResult.skillsAnalysis?.missingToolsAndFrameworks?.length || 0)
+                    })
+                  </span>
                 </div>
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem' }}>
                   {analysisResult.skillsAnalysis?.missingTechnicalSkills?.map((skill, i) => (

@@ -18,19 +18,23 @@ Candidates can practice against their uploaded resume, their actual public GitHu
   - Enforces strict HTTPS `github.com` URL validation, `maxRedirects: 0` (blocks `3xx` redirects cleanly without leaking `GITHUB_TOKEN`), configurable file/repo/byte limits, and controlled fetch concurrency.
   - Prioritizes architecture-critical files (`README.md`, `package.json`, `Dockerfile`, controllers, services, models, schemas, routes, middleware, hooks, components) and skips lockfiles, binaries, generated/minified bundles, and sensitive filenames (`.env`, `.pem`, `.key`, credentials).
   - Redacts 12 credential/secret patterns inline and sanitizes prompt-injection tags before any text is sent to embeddings or Gemini.
-  - Uses commit SHA caching and per-file SHA-256 content hashes to re-embed only modified or new files and delete stale chunks.
+  - Uses commit SHA caching (`lastSuccessfulCommitSha` vs `latestSeenCommitSha`) and per-file SHA-256 content hashes stored in an embedded `indexedFiles` subdocument array (`{ filePath, contentHash, chunkCount, commitSha, indexVersion, lastIndexedAt }`, `_id: false`) — safe for nested and multi-dot file paths in Mongoose.
+  - Distinguishes fetched, failed, omitted, skipped, truncated-tree, and confirmed-deleted files; preserves existing vectors on temporary download failures or truncated trees and marks repositories `partial` so the same-commit cache never skips retries.
+  - Tracks exact per-file `chunkCount` and derives `totalChunkCount` by summing active subdocuments.
+  - Replaces Qdrant vectors safely using **staged versioning** (`isStaged: true` -> activate -> MongoDB save -> obsolete vector cleanup) with rollback on staging failures, plus non-destructive vector reconciliation (`reconcileRepositoryVectors`).
 - **Code-Aware Chunking & Hybrid Qdrant Retrieval**
   - Splits code along logical boundaries (functions, classes, routes, React components, SQL DDL, Markdown headings) preserving comments, imports, `startLine`/`endLine`, `functionName`, `commitSha`, and `contentHash`, with an overlapping line-window fallback.
-  - Uses two separate Qdrant collections with **server-side metadata filtering** for candidate isolation:
+  - Uses two separate Qdrant collections with **server-side metadata filtering** for candidate isolation (and `must_not: [{ key: "isStaged", match: { value: true } }]`):
     - `prepmatrix_resumes` (filtered by `userId` + `resumeId`)
     - `prepmatrix_github_code` (filtered by `userId` + `repositoryId`)
-  - Detects embedding vector dimensions dynamically from the configured embedding model (never hardcoded).
+  - Detects and validates embedding vector dimensions dynamically against existing collections (throws a clear migration error on mismatch rather than mixing incompatible vector spaces).
   - Blends semantic similarity with **camelCase-aware IDF lexical weighting** and Jaccard deduplication so rare identifiers (e.g., `verifyWebhookSignature`) rank above common tokens (`user`, `data`).
-  - Gracefully falls back to resume RAG if GitHub retrieval fails or Qdrant is unavailable.
-- **Compiled LangGraph Workflow with Durable Pause/Resume**
+  - Gracefully falls back to resume RAG if GitHub retrieval fails, and honestly reports `unavailable` when neither GitHub nor resume context exists.
+- **Compiled 7-Node LangGraph Workflow with Durable Pause/Resume**
   - Runs the actual compiled `StateGraph` backed by `MongoCheckpointSaver` (`GraphCheckpoint` collection) so active sessions survive server restarts.
-  - Isolates `interrupt()` inside a dedicated, pure **`awaitCandidateAnswer`** node *after* `generateQuestion` persists state — so resuming with `Command({ resume })` **never** re-executes Gemini question generation, avoids duplicate token charges, and guarantees evaluation uses the exact question displayed to the candidate.
-  - Prevents duplicate/concurrent or stale answer submissions with an atomic `pendingTurnLock` and optional `turnNumber` check (`409 Conflict`).
+  - Isolates `interrupt()` inside a dedicated, pure **`awaitCandidateAnswer` (Node 4)** *after* `generateQuestion` persists state — so resuming with `Command({ resume })` **never** re-executes Gemini question generation, avoids duplicate token charges, and guarantees evaluation uses the exact question displayed to the candidate.
+  - Prevents duplicate/concurrent or stale answer submissions with a **lease-based atomic lock** (`pendingTurnLock`, `lockId`, `lockedAt`, `lockExpiresAt`, `requestId`, `lastSubmissionKey`), periodic heartbeat renewal, conditional release/commit checking `lockId`, required explicit `turnNumber`, and checkpoint inspection before recovering expired locks (`409 Conflict`).
+  - Prunes historical thread checkpoints after interview completion while preserving the newest checkpoints (`pruneThreadCheckpoints`).
 - **Dual-Rubric Code-Grounded Evaluation (Zod Validated)**
   - **Technical questions:** Deterministic weighted score calculated on the backend:
     - Technical correctness: **40%**
@@ -62,22 +66,36 @@ flowchart LR
     H --> I["Qdrant prepmatrix_github_code (userId + repositoryId)"]
 ```
 
-### LangGraph Execution Flow
+### LangGraph Execution Flow (7 Nodes)
 
 ```mermaid
 flowchart TD
     Start((START)) --> N1["1. prepareInterviewContext"]
     N1 --> N2["2. retrieveContext (Hybrid Resume + GitHub)"]
     N2 --> N3["3. generateQuestion (Gemini + anti-repetition)"]
-    N3 --> Gate["awaitCandidateAnswer (pure interrupt() gate)"]
-    Gate -->|"Command({ resume: answer })"| N4["4. evaluateAnswer (40/25/20/15 or STAR, Zod)"]
-    N4 --> N5["5. determineNextTopic (adaptive difficulty)"]
-    N5 -->|"turnCount < maxTurns"| N2
-    N5 -->|"turnCount >= maxTurns"| N6["6. generateReport (weighted score + citations)"]
-    N6 --> End((END))
+    N3 --> N4["4. awaitCandidateAnswer (pure interrupt() gate)"]
+    N4 -->|"Command({ resume: answer })"| N5["5. evaluateAnswer (40/25/20/15 or STAR, Zod)"]
+    N5 --> N6["6. determineNextTopic (adaptive difficulty)"]
+    N6 -->|"turnCount < maxTurns"| N2
+    N6 -->|"turnCount >= maxTurns"| N7["7. generateReport (weighted score + citations)"]
+    N7 --> End((END))
 ```
 
-> **Why `awaitCandidateAnswer` is separate:** LangGraph restarts an interrupted node from line 1 when execution resumes. Putting `interrupt()` in a zero-side-effect node after `generateQuestion` guarantees Gemini is called once per turn and the evaluated question is byte-for-byte identical to the displayed question.
+> **Why Node 4 (`awaitCandidateAnswer`) is separate:** LangGraph restarts an interrupted node from line 1 when execution resumes. Putting `interrupt()` in a zero-side-effect node after `generateQuestion` guarantees Gemini is called once per turn and the evaluated question is byte-for-byte identical to the displayed question.
+
+### Repository Indexing States & Safe Vector Replacement
+
+- **States:** `pending` → `fetching` → `chunking` → `embedding` → `completed` | `partial` | `failed`
+- **Partial recovery:** When individual file downloads time out or GitHub returns `treeTruncated: true`, previous file metadata/vectors are retained, `status` becomes `partial`, `lastSuccessfulCommitSha` is not overwritten, and subsequent retries at the same commit SHA re-attempt missing files.
+- **Staged Qdrant replacement:** New/modified chunks are embedded and validated first, upserted with `isStaged: true` and a unique `indexVersion`, activated via `setPayload`, persisted to MongoDB (`indexedFiles`), and only then are obsolete vectors deleted. Note that MongoDB and Qdrant do not share a distributed transaction; this staged workflow keeps previously active vectors searchable if embedding, upsert, or activation fails.
+
+### Embedding Model Migration Procedure
+
+Changing `GEMINI_EMBEDDING_MODEL` or `GEMINI_EMBEDDING_DIMENSION` can change vector dimensions or embedding space. `ensureCollection()` refuses to mix mismatched dimensions in an existing collection. To migrate safely without losing data:
+1. Point `QDRANT_GITHUB_COLLECTION` (and/or `QDRANT_RESUME_COLLECTION`) to a **new versioned collection name** (e.g., `prepmatrix_github_code_v2`).
+2. Update `GEMINI_EMBEDDING_MODEL` and optional `GEMINI_EMBEDDING_DIMENSION`.
+3. Re-index repositories (`POST /api/v1/repositories/:id/reindex` with `{ "force": true }`) and resumes against the new collection.
+4. Verify retrieval quality before retiring the old collection.
 
 ---
 
@@ -95,7 +113,9 @@ flowchart TD
 ```text
 PrepMatrix/
 ├── backend/
-│   ├── config/db.js
+│   ├── config/
+│   │   ├── db.js
+│   │   └── gemini.js
 │   ├── controllers/
 │   │   ├── auth.controller.js
 │   │   ├── interview.controller.js
@@ -128,6 +148,7 @@ PrepMatrix/
 │   │   ├── starEvaluator.service.js
 │   │   └── vectorStore.service.js
 │   ├── tests/
+│   │   ├── auditFixes.test.js
 │   │   ├── github.test.js
 │   │   ├── langgraph.test.js
 │   │   ├── ragAndEvaluator.test.js
@@ -137,6 +158,7 @@ PrepMatrix/
 │   │   ├── emailTemplates.js
 │   │   ├── geminiClient.js
 │   │   ├── githubUrl.js
+│   │   ├── pagination.js
 │   │   └── sendemail.js
 │   ├── .env.example
 │   ├── docker-compose.yaml
@@ -186,7 +208,7 @@ Base URL: `/api/v1`
 | Method | Endpoint | Auth | Purpose |
 | --- | --- | --- | --- |
 | `POST` | `/upload` | Required | Upload PDF, parse text & structured JSON |
-| `GET` | `/my-resumes` | Required | List user's resumes |
+| `GET` | `/my-resumes` | Required | List user's resumes (cursor pagination: `?limit=&cursor=`) |
 | `GET` | `/:id` | Required | Get structured resume details |
 | `POST` | `/:id/ats-score` | Required | Score resume against a Job Description |
 | `DELETE` | `/:id` | Required | Delete resume |
@@ -195,9 +217,9 @@ Base URL: `/api/v1`
 | Method | Endpoint | Auth | Purpose |
 | --- | --- | --- | --- |
 | `POST` | `/` | Required (rate-limited) | Validate public GitHub URL & queue async indexing |
-| `GET` | `/` | Required | List connected repos + URLs detected in resumes |
+| `GET` | `/` | Required | List connected repos (cursor pagination: `?limit=&cursor=`) + resume URLs |
 | `GET` | `/:id` | Required | Fetch repository metadata (ownership checked) |
-| `GET` | `/:id/status` | Required | Poll indexing status, file/chunk counts, errors |
+| `GET` | `/:id/status` | Required | Poll indexing status (`pending`/`fetching`/`chunking`/`embedding`/`completed`/`partial`/`failed`), counts, `failedFilePaths`, errors |
 | `POST` | `/:id/reindex` | Required (rate-limited) | Incremental (or `{ "force": true }` full) re-index |
 | `DELETE` | `/:id` | Required | Remove repository record & Qdrant vectors |
 
@@ -205,9 +227,9 @@ Base URL: `/api/v1`
 | Method | Endpoint | Auth | Purpose |
 | --- | --- | --- | --- |
 | `POST` | `/start` | Required (rate-limited) | Start compiled LangGraph session |
-| `POST` | `/submit-answer` | Required (rate-limited) | Resume graph with candidate answer & optional `turnNumber` |
+| `POST` | `/submit-answer` | Required (rate-limited) | Resume graph with candidate answer & required explicit `turnNumber` (lease-locked) |
 | `POST` | `/:id/retry-evaluation` | Required (rate-limited) | Retry any turn marked `incomplete` (max 3 retries) |
-| `GET` | `/my-interviews` | Required | List past interview sessions |
+| `GET` | `/my-interviews` | Required | List past interview sessions (cursor pagination: `?limit=&cursor=`) |
 | `GET` | `/:id` | Required | Fetch full session (`idealAnswer` hidden on unanswered turns) |
 | `DELETE` | `/:id` | Required | Delete session & its LangGraph checkpoints |
 
@@ -271,8 +293,12 @@ See [backend/.env.example](backend/.env.example) and [frontend/.env.example](fro
 | `ACCESS_TOKEN_SECRET` / `REFRESH_TOKEN_SECRET` | — | JWT signing secrets |
 | `CLIENT_URL` | `http://localhost:5173` | Allowed CORS origin(s), comma-separated |
 | `GEMINI_API_KEY` | — | Gemini LLM & embedding API key |
-| `GEMINI_MODEL` / `GEMINI_FALLBACK_MODEL` | `gemini-2.5-flash` / `gemini-2.0-flash-lite` | Configurable generation models |
-| `GEMINI_EMBEDDING_MODEL` | `gemini-embedding-001` | Embedding model (dimension probed dynamically) |
+| `GEMINI_MODEL` / `GEMINI_FALLBACK_MODEL` | `gemini-3.8-flash` / `gemini-3.5-flash-lite` | Centralized generation models (`backend/config/gemini.js`) |
+| `GEMINI_ATS_MODEL` / `GEMINI_RESUME_MODEL` | `gemini-3.8-flash` / `gemini-3.5-flash-lite` | Task-specific overrides for ATS & resume parsing |
+| `GEMINI_EMBEDDING_MODEL` | `gemini-embedding-001` | Embedding model (dimension verified dynamically) |
+| `GEMINI_EMBEDDING_DIMENSION` | unset (3072 default) | Optional Matryoshka dimension (`128–3072`); use new collection if changed |
+| `GEMINI_TIMEOUT_MS` / `GEMINI_MAX_RETRIES` | `30000` / `2` | Request timeout & bounded retry count with jitter + `Retry-After` |
+| `INTERVIEW_LOCK_LEASE_MS` | `60000` | Turn submission lease duration (min `10000` ms) |
 | `QDRANT_URL` / `QDRANT_API_KEY` | `http://localhost:6333` | Qdrant endpoint & optional Cloud key |
 | `QDRANT_RESUME_COLLECTION` | `prepmatrix_resumes` | Resume vector collection |
 | `QDRANT_GITHUB_COLLECTION` | `prepmatrix_github_code` | GitHub code vector collection |
@@ -293,20 +319,25 @@ See [backend/.env.example](backend/.env.example) and [frontend/.env.example](fro
 Automated tests run via Node's built-in test runner (`node --test tests/*.test.js`) with mocked GitHub, Qdrant, MongoDB, and Gemini APIs — no real API credits are consumed:
 
 ```bash
-cd backend && npm test       # 24 tests passing
+cd backend && npm test       # 38 tests passing
+cd frontend && npm run lint  # 0 warnings, 0 errors (oxlint)
 cd frontend && npm run build # Production Vite build
 ```
 
 Covered areas include:
+- Real Mongoose `Repository` validation of dotted/nested paths (`indexedFiles` array), deduplication, exact derived counts, legacy `fileHashes` conversion, and compound index checks (confirming no TTL index on `Interview`)
+- Partial GitHub fetch recovery, truncated-tree protection, exact chunk counting across add/modify/delete/unchanged runs, and same-commit cache bypass for `partial` repositories
+- Safe staged Qdrant replacement (uncommitted `isStaged: true` isolation, rollback on upsert/activation failure, preservation of active vectors, dimension-mismatch error, vector reconciliation)
+- Centralized Gemini config (no retired models, dimension validation, `401` short-circuit, `404` fallback, `Retry-After` parsing) and strict Zod ATS validation without arbitrary fallback scores
 - Strict GitHub URL parsing, resume URL extraction, commit-pinned `#Lstart-Lend` link generation, and traversal/SHA rejection
 - `maxRedirects: 0` enforcement and non-retried `301`/`302` redirect blocking
 - Secret detection/redaction, sensitive filename filtering, and prompt-injection sanitization
 - Code-aware chunking boundaries, imports, line numbers, and metadata
-- Qdrant server-side `userId` isolation, dynamic embedding dimensions, and graceful fallback when Qdrant/GitHub fail
-- Commit SHA short-circuiting and incremental file-hash re-indexing
+- Qdrant server-side `userId` isolation and graceful fallback / honest `unavailable` reporting when GitHub/Qdrant fail
 - IDF lexical weighting for rare code identifiers
-- Compiled LangGraph execution: **no duplicate Gemini question call on resume**, **exact displayed-vs-evaluated question identity**, **checkpoint recovery across simulated server restarts**, and **concurrent/stale `turnNumber` duplicate submission rejection (`409`)**
+- Compiled 7-node LangGraph execution: **no duplicate Gemini question call on resume**, **exact displayed-vs-evaluated question identity**, **checkpoint recovery across simulated server restarts**, **expired lease-lock recovery from checkpoint**, **stale-worker protection**, **checkpoint pruning**, and **concurrent/stale `turnNumber` duplicate submission rejection (`409`)**
 - Deterministic `40/25/20/15` technical + STAR behavioral scoring and `incomplete` handling on invalid JSON or Gemini failures
+- Cursor pagination helpers (limit clamping, malformed cursor handling, deterministic sorting)
 
 ---
 
@@ -316,4 +347,6 @@ Covered areas include:
 - **Untrusted source handling:** Repository content is treated strictly as untrusted data inside delimited evidence blocks; imported code and scripts are never executed.
 - **External AI notice:** Selected source code snippets are sent to external embedding/LLM providers strictly for interview generation and evaluation.
 - **In-process background work & rate limits:** Repository indexing runs via `setImmediate` and rate limiting is in-memory per process; multi-instance deployments should swap in a persistent queue (e.g., BullMQ/Redis) and a shared rate-limit store.
-- **Live verification pending:** Automated suites use mocks; end-to-end verification against live MongoDB, Qdrant, GitHub API, and Gemini credentials should be run after populating `backend/.env`.
+- **Email client eager init:** `backend/utils/sendemail.js` instantiates `new Resend(process.env.RESEND_API_KEY)` at module load time, so importing `auth.controller.js` requires `RESEND_API_KEY` to be set.
+- **Live verification pending:** `backend/.env`, `frontend/.env`, and a running Docker/MongoDB/Qdrant stack are absent in this environment. Automated suites use mocks and real Mongoose schema validation; end-to-end verification against live MongoDB, Qdrant, GitHub API, and Gemini credentials remains pending.
+- **No frontend unit-test runner installed:** Frontend verification covers `oxlint` (`0` errors, `0` warnings) and Vite production build (`npm run build`); component interaction tests remain manual until a test runner (e.g., Vitest + Testing Library) is added.

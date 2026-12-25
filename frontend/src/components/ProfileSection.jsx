@@ -14,8 +14,7 @@ import {
   Loader2,
   AlertCircle,
   Plus,
-  X,
-  ExternalLink
+  X
 } from 'lucide-react';
 import { authApi, interviewApi } from '../services/api';
 
@@ -33,49 +32,40 @@ const LinkedinIcon = ({ size = 14 }) => (
   </svg>
 );
 
-export default function ProfileSection({
-  user,
-  onUpdateUser,
-  resumes = [],
-  onNavigate,
-  onRequireAuth,
-  onLogout
-}) {
-  // If not logged in, prompt auth
-  if (!user) {
-    return (
-      <div style={{ padding: '4rem 0 6rem' }}>
-        <div className="container">
-          <div className="glass-card" style={{ maxWidth: '520px', margin: '0 auto', textAlign: 'center', padding: '3.5rem 2rem' }}>
-            <div style={{
-              width: '64px',
-              height: '64px',
-              borderRadius: '16px',
-              background: 'rgba(56, 189, 248, 0.1)',
-              border: '1px solid rgba(56, 189, 248, 0.25)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              margin: '0 auto 1.5rem'
-            }}>
-              <User size={32} color="#38bdf8" />
-            </div>
-            <h2 style={{ fontSize: '1.6rem', fontWeight: 800, marginBottom: '0.6rem' }}>
-              Candidate Profile
-            </h2>
-            <p style={{ color: '#94a3b8', fontSize: '0.95rem', lineHeight: 1.6, marginBottom: '2rem' }}>
-              Please sign in to access your candidate profile, manage your career goals, and review your practice scores.
-            </p>
-            <button onClick={onRequireAuth} className="btn btn-primary" style={{ width: '100%', padding: '0.85rem' }}>
-              Sign In to Your Account
-            </button>
+function UnauthenticatedProfile({ onRequireAuth }) {
+  return (
+    <div style={{ padding: '4rem 0 6rem' }}>
+      <div className="container">
+        <div className="glass-card" style={{ maxWidth: '520px', margin: '0 auto', textAlign: 'center', padding: '3.5rem 2rem' }}>
+          <div style={{
+            width: '64px',
+            height: '64px',
+            borderRadius: '16px',
+            background: 'rgba(56, 189, 248, 0.1)',
+            border: '1px solid rgba(56, 189, 248, 0.25)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            margin: '0 auto 1.5rem'
+          }}>
+            <User size={32} color="#38bdf8" />
           </div>
+          <h2 style={{ fontSize: '1.6rem', fontWeight: 800, marginBottom: '0.6rem' }}>
+            Candidate Profile
+          </h2>
+          <p style={{ color: '#94a3b8', fontSize: '0.95rem', lineHeight: 1.6, marginBottom: '2rem' }}>
+            Please sign in to access your candidate profile, manage your career goals, and review your practice scores.
+          </p>
+          <button onClick={onRequireAuth} className="btn btn-primary" style={{ width: '100%', padding: '0.85rem' }}>
+            Sign In to Your Account
+          </button>
         </div>
       </div>
-    );
-  }
+    </div>
+  );
+}
 
-  // Profile Form State
+function AuthenticatedProfile({ user, onUpdateUser, resumes = [], onNavigate, onLogout }) {
   const [username, setUsername] = useState(user.username || '');
   const [targetRole, setTargetRole] = useState(user.targetRole || 'Full Stack Engineer');
   const [bio, setBio] = useState(user.bio || '');
@@ -84,31 +74,16 @@ export default function ProfileSection({
   const [skills, setSkills] = useState(Array.isArray(user.skills) ? user.skills : []);
   const [newSkillInput, setNewSkillInput] = useState('');
 
-  // Status & Feedback States
   const [savingProfile, setSavingProfile] = useState(false);
   const [profileSuccessMsg, setProfileSuccessMsg] = useState('');
   const [profileErrorMsg, setProfileErrorMsg] = useState('');
 
-  // Stats State
   const [interviewStats, setInterviewStats] = useState({
     totalInterviews: 0,
     averageScore: 0,
     loading: true
   });
 
-  // Sync state when user prop updates
-  useEffect(() => {
-    if (user) {
-      setUsername(user.username || '');
-      setTargetRole(user.targetRole || 'Full Stack Engineer');
-      setBio(user.bio || '');
-      setGithubUrl(user.githubUrl || '');
-      setLinkedinUrl(user.linkedinUrl || '');
-      setSkills(Array.isArray(user.skills) ? user.skills : []);
-    }
-  }, [user]);
-
-  // Fetch interview records for candidate stats
   useEffect(() => {
     let isMounted = true;
     const loadInterviewStats = async () => {
@@ -116,9 +91,14 @@ export default function ProfileSection({
         const res = await interviewApi.getMyInterviews();
         if (isMounted && res.data?.success) {
           const list = res.data.interviews || [];
-          const completed = list.filter(i => i.status === 'completed' && i.finalReport?.averageScore !== undefined);
+          const completed = list.filter(
+            (i) => i.status === 'completed' && typeof i.finalReport?.averageScore === 'number'
+          );
           const avg = completed.length > 0
-            ? Math.round(completed.reduce((acc, curr) => acc + (curr.finalReport?.averageScore || 0), 0) / completed.length)
+            ? Math.round(
+                completed.reduce((acc, curr) => acc + (curr.finalReport?.averageScore || 0), 0) /
+                  completed.length
+              )
             : 0;
 
           setInterviewStats({
@@ -127,15 +107,16 @@ export default function ProfileSection({
             loading: false
           });
         }
-      } catch (e) {
-        if (isMounted) setInterviewStats(prev => ({ ...prev, loading: false }));
+      } catch {
+        if (isMounted) setInterviewStats((prev) => ({ ...prev, loading: false }));
       }
     };
     loadInterviewStats();
-    return () => { isMounted = false; };
+    return () => {
+      isMounted = false;
+    };
   }, []);
 
-  // Handle Profile Update
   const handleSaveProfile = async (e) => {
     e.preventDefault();
     setProfileErrorMsg('');
@@ -166,18 +147,17 @@ export default function ProfileSection({
     }
   };
 
-  // Handle Skill Tag Addition
   const handleAddSkill = (e) => {
     e.preventDefault();
     const trimmed = newSkillInput.trim();
     if (trimmed && !skills.includes(trimmed)) {
-      setSkills([...skills, trimmed]);
+      setSkills((prev) => [...prev, trimmed]);
       setNewSkillInput('');
     }
   };
 
   const handleRemoveSkill = (skillToRemove) => {
-    setSkills(skills.filter(s => s !== skillToRemove));
+    setSkills((prev) => prev.filter((s) => s !== skillToRemove));
   };
 
   const memberSince = user.createdAt
@@ -200,8 +180,6 @@ export default function ProfileSection({
           background: 'radial-gradient(ellipse at top left, rgba(14, 116, 144, 0.15), rgba(15, 23, 42, 0.85))'
         }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '1.5rem' }}>
-            
-            {/* Left: Avatar & Candidate Info */}
             <div style={{ display: 'flex', alignItems: 'center', gap: '1.5rem' }}>
               <div style={{
                 width: '76px',
@@ -243,7 +221,6 @@ export default function ProfileSection({
               </div>
             </div>
 
-            {/* Right: Quick Action Logout Button */}
             <button
               onClick={onLogout}
               className="btn btn-secondary"
@@ -256,7 +233,6 @@ export default function ProfileSection({
             >
               <LogOut size={15} /> Log Out
             </button>
-
           </div>
         </div>
 
@@ -267,8 +243,6 @@ export default function ProfileSection({
           gap: '1.25rem',
           marginBottom: '2rem'
         }}>
-          
-          {/* Card 1: Resumes */}
           <div
             onClick={() => onNavigate('resumes')}
             className="glass-card"
@@ -294,7 +268,6 @@ export default function ProfileSection({
             </div>
           </div>
 
-          {/* Card 2: Mock Interviews */}
           <div
             onClick={() => onNavigate('history')}
             className="glass-card"
@@ -320,7 +293,6 @@ export default function ProfileSection({
             </div>
           </div>
 
-          {/* Card 3: Avg STAR Score */}
           <div
             onClick={() => onNavigate('interview')}
             className="glass-card"
@@ -333,7 +305,7 @@ export default function ProfileSection({
           >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.75rem' }}>
               <span style={{ fontSize: '0.8rem', color: '#94a3b8', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                Avg STAR Score
+                Avg Interview Score
               </span>
               <Award size={18} color="#fbbf24" />
             </div>
@@ -350,17 +322,14 @@ export default function ProfileSection({
               <ArrowRight size={12} />
             </div>
           </div>
-
         </div>
 
         {/* 3. MAIN EDIT PROFILE GRID */}
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(360px, 1fr))', gap: '2rem' }}>
-
-          {/* LEFT: Career & Profile Details */}
           <div className="glass-card" style={{ padding: '2rem' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem', marginBottom: '1.5rem', borderBottom: '1px solid rgba(255, 255, 255, 0.08)', paddingBottom: '1rem' }}>
               <Briefcase size={20} color="#38bdf8" />
-              <h2 style={{ fontSize: '1.25rem', fontWeight: 700, margin: 0 }}>Career Preferences & Info</h2>
+              <h2 style={{ fontSize: '1.25rem', fontWeight: 700, margin: 0 }}>Career Preferences &amp; Info</h2>
             </div>
 
             {profileSuccessMsg && (
@@ -400,8 +369,6 @@ export default function ProfileSection({
             )}
 
             <form onSubmit={handleSaveProfile}>
-              
-              {/* Username */}
               <div style={{ marginBottom: '1.25rem' }}>
                 <label style={{ display: 'block', fontSize: '0.85rem', fontWeight: 600, color: '#cbd5e1', marginBottom: '0.4rem' }}>
                   Candidate Full Name / Username
@@ -416,7 +383,6 @@ export default function ProfileSection({
                 />
               </div>
 
-              {/* Target Role */}
               <div style={{ marginBottom: '1.25rem' }}>
                 <label style={{ display: 'block', fontSize: '0.85rem', fontWeight: 600, color: '#cbd5e1', marginBottom: '0.4rem' }}>
                   Target Engineering Role
@@ -426,16 +392,15 @@ export default function ProfileSection({
                   onChange={(e) => setTargetRole(e.target.value)}
                   className="select-field"
                 >
-                  <option value="Full Stack Engineer">Full Stack Engineer (Node.js & React)</option>
-                  <option value="Backend Systems Engineer">Backend Systems Engineer (Microservices & DBs)</option>
-                  <option value="Frontend Engineer">Frontend Engineer (React & Modern UI)</option>
-                  <option value="AI / ML Engineer">AI / ML Engineer (LLMs & RAG Systems)</option>
-                  <option value="Cloud & DevOps Engineer">Cloud & DevOps Engineer (Docker & Kubernetes)</option>
-                  <option value="Mobile Engineer">Mobile Engineer (React Native & Flutter)</option>
+                  <option value="Full Stack Engineer">Full Stack Engineer (Node.js &amp; React)</option>
+                  <option value="Backend Systems Engineer">Backend Systems Engineer (Microservices &amp; DBs)</option>
+                  <option value="Frontend Engineer">Frontend Engineer (React &amp; Modern UI)</option>
+                  <option value="AI / ML Engineer">AI / ML Engineer (LLMs &amp; RAG Systems)</option>
+                  <option value="Cloud & DevOps Engineer">Cloud &amp; DevOps Engineer (Docker &amp; Kubernetes)</option>
+                  <option value="Mobile Engineer">Mobile Engineer (React Native &amp; Flutter)</option>
                 </select>
               </div>
 
-              {/* Bio */}
               <div style={{ marginBottom: '1.25rem' }}>
                 <label style={{ display: 'block', fontSize: '0.85rem', fontWeight: 600, color: '#cbd5e1', marginBottom: '0.4rem' }}>
                   Professional Summary / Bio
@@ -449,7 +414,6 @@ export default function ProfileSection({
                 />
               </div>
 
-              {/* Social URLs */}
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem', marginBottom: '1.25rem' }}>
                 <div>
                   <label style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', fontSize: '0.85rem', fontWeight: 600, color: '#cbd5e1', marginBottom: '0.4rem' }}>
@@ -477,17 +441,21 @@ export default function ProfileSection({
                 </div>
               </div>
 
-              {/* Skills Tags */}
               <div style={{ marginBottom: '1.75rem' }}>
                 <label style={{ display: 'block', fontSize: '0.85rem', fontWeight: 600, color: '#cbd5e1', marginBottom: '0.4rem' }}>
-                  Core Technical Skills & Stack
+                  Core Technical Skills &amp; Stack
                 </label>
                 <div style={{ display: 'flex', gap: '0.5rem', marginBottom: '0.65rem' }}>
                   <input
                     type="text"
                     value={newSkillInput}
                     onChange={(e) => setNewSkillInput(e.target.value)}
-                    onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); handleAddSkill(e); } }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleAddSkill(e);
+                      }
+                    }}
                     className="input-field"
                     placeholder="Add a skill (e.g. Redis, Docker, TypeScript)..."
                     style={{ flex: 1 }}
@@ -508,9 +476,9 @@ export default function ProfileSection({
                       No skills added yet. Add skills to personalize mock questions.
                     </span>
                   ) : (
-                    skills.map((skill, idx) => (
+                    skills.map((skill) => (
                       <span
-                        key={idx}
+                        key={skill}
                         style={{
                           display: 'inline-flex',
                           alignItems: 'center',
@@ -546,7 +514,6 @@ export default function ProfileSection({
                 </div>
               </div>
 
-              {/* Submit Button */}
               <button
                 type="submit"
                 disabled={savingProfile}
@@ -565,20 +532,15 @@ export default function ProfileSection({
                   </>
                 )}
               </button>
-
             </form>
           </div>
 
-          {/* RIGHT: Quick Workspace Navigation */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: '2rem' }}>
-
-            {/* Quick Workspace Shortcuts */}
             <div className="glass-card" style={{ padding: '1.75rem' }}>
               <h3 style={{ fontSize: '0.95rem', fontWeight: 700, color: '#f8fafc', marginBottom: '1rem' }}>
                 Quick Workspace Navigation
               </h3>
               <div style={{ display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
-                
                 <button
                   onClick={() => onNavigate('interview')}
                   className="btn-ghost"
@@ -620,7 +582,7 @@ export default function ProfileSection({
                 >
                   <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
                     <Award size={16} color="#fbbf24" />
-                    <span>ATS Resume & Job Description Matcher</span>
+                    <span>ATS Resume &amp; Job Description Matcher</span>
                   </div>
                   <ArrowRight size={14} color="#64748b" />
                 </button>
@@ -666,19 +628,42 @@ export default function ProfileSection({
                 >
                   <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
                     <History size={16} color="#a855f7" />
-                    <span>Interview History & STAR Scorecards</span>
+                    <span>Interview History &amp; Scorecards</span>
                   </div>
                   <ArrowRight size={14} color="#64748b" />
                 </button>
-
               </div>
             </div>
-
           </div>
-
         </div>
 
       </div>
     </div>
+  );
+}
+
+export default function ProfileSection({
+  user,
+  onUpdateUser,
+  resumes = [],
+  onNavigate,
+  onRequireAuth,
+  onLogout
+}) {
+  if (!user) {
+    return <UnauthenticatedProfile onRequireAuth={onRequireAuth} />;
+  }
+
+  // Keying by user identity resets all form & stats state cleanly when switching accounts
+  const userKey = user._id || user.id || user.email || 'active';
+  return (
+    <AuthenticatedProfile
+      key={userKey}
+      user={user}
+      onUpdateUser={onUpdateUser}
+      resumes={resumes}
+      onNavigate={onNavigate}
+      onLogout={onLogout}
+    />
   );
 }

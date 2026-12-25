@@ -1,8 +1,8 @@
 import React from 'react';
-import { FileText, Trash2, ArrowRight, Award, Plus, Calendar, AlertCircle } from 'lucide-react';
+import { FileText, Trash2, ArrowRight, Award, Plus } from 'lucide-react';
 import { resumeApi } from '../services/api';
 
-export default function ResumeVault({ user, resumes, onRefreshResumes, onSelectForInterview, onSelectForAts, onOpenUpload, onRequireAuth }) {
+export default function ResumeVault({ user, resumes, onRefreshResumes, onSelectForInterview, onOpenUpload, onRequireAuth }) {
   const uniqueResumes = React.useMemo(() => {
     if (!user || !resumes || !Array.isArray(resumes)) return [];
     const seen = new Set();
@@ -18,7 +18,7 @@ export default function ResumeVault({ user, resumes, onRefreshResumes, onSelectF
 
   const handleDelete = async (id) => {
     if (!user) {
-      onRequireAuth && onRequireAuth();
+      if (onRequireAuth) onRequireAuth();
       return;
     }
     if (!window.confirm('Delete this resume from your vault?')) return;
@@ -26,7 +26,7 @@ export default function ResumeVault({ user, resumes, onRefreshResumes, onSelectF
       await resumeApi.deleteResume(id);
       onRefreshResumes();
     } catch (err) {
-      alert('Failed to delete resume');
+      alert(err.response?.data?.message || 'Failed to delete resume');
     }
   };
 

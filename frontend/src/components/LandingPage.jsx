@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { ArrowRight, Play, Sparkles, UploadCloud, FileText, CheckCircle2, Shield, Terminal, Award, ChevronDown, ChevronUp, Loader2, Target, Bot } from 'lucide-react';
+import { ArrowRight, UploadCloud, Terminal, Award, ChevronDown, ChevronUp, Loader2, Target } from 'lucide-react';
 import { resumeApi } from '../services/api';
 
 export default function LandingPage({ onLaunchInterview, onLaunchAts, onOpenAuth, user }) {
@@ -40,11 +40,11 @@ export default function LandingPage({ onLaunchInterview, onLaunchAts, onOpenAuth
     setDemoLoading(true);
 
     try {
-      const defaultRole = 'Senior Full Stack & AI Systems Engineer (APIs, Architecture, Cloud)';
-      const uploadRes = await resumeApi.uploadResume(demoFile, defaultRole);
+      const targetJd = demoJd.trim() || 'Senior Full Stack & AI Systems Engineer (APIs, Architecture, Cloud)';
+      const uploadRes = await resumeApi.uploadResume(demoFile, targetJd);
       if (uploadRes.data?.success) {
         const resumeId = uploadRes.data.resume.id;
-        const scoreRes = await resumeApi.analyzeAtsScore(resumeId, defaultRole);
+        const scoreRes = await resumeApi.analyzeAtsScore(resumeId, targetJd);
         if (scoreRes.data?.success) {
           setDemoResult(scoreRes.data.analysis);
         }
@@ -674,6 +674,30 @@ export default function LandingPage({ onLaunchInterview, onLaunchAts, onOpenAuth
                   </div>
                 </div>
 
+                {/* Optional Job Description for Alignment Check */}
+                <div style={{ marginTop: '1.25rem' }}>
+                  <label
+                    htmlFor="demo-jd-input"
+                    style={{
+                      display: 'block',
+                      fontSize: '0.85rem',
+                      fontWeight: 600,
+                      color: '#cbd5e1',
+                      marginBottom: '0.5rem'
+                    }}
+                  >
+                    Job Description <span style={{ color: '#64748b', fontWeight: 400 }}>(optional — paste to check alignment with a specific JD)</span>
+                  </label>
+                  <textarea
+                    id="demo-jd-input"
+                    className="textarea-field"
+                    rows={4}
+                    value={demoJd}
+                    onChange={(e) => setDemoJd(e.target.value)}
+                    placeholder="Paste the target job description here to check your resume alignment..."
+                  />
+                </div>
+
               </div>
 
               {/* Action Button */}
@@ -687,10 +711,10 @@ export default function LandingPage({ onLaunchInterview, onLaunchAts, onOpenAuth
                   {demoLoading ? (
                     <>
                       <Loader2 size={18} className="animate-spin" />
-                      <span>Analyzing Resume Match...</span>
+                      <span>Checking alignment...</span>
                     </>
                   ) : (
-                    <span>Run my free analysis</span>
+                    <span>{demoJd.trim() ? 'Check alignment with JD' : 'Run my free analysis'}</span>
                   )}
                 </button>
               </div>

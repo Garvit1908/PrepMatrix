@@ -432,8 +432,17 @@ Generate Question ${state.turnCount + 1}:`;
 }
 
 /**
- * Builds and compiles the 6-node LangGraph StateGraph plus a pure `awaitCandidateAnswer`
- * interrupt gate so resuming never re-executes chargeable question generation.
+ * Builds and compiles the 7-node LangGraph StateGraph:
+ *   1. prepareInterviewContext
+ *   2. retrieveContext
+ *   3. generateQuestion
+ *   4. awaitCandidateAnswer (pure zero-side-effect interrupt() gate)
+ *   5. evaluateAnswer
+ *   6. determineNextTopic
+ *   7. generateReport
+ *
+ * Isolating interrupt() inside node 4 ensures resuming via Command({ resume })
+ * never re-executes chargeable Gemini question generation in node 3.
  */
 function buildInterviewGraph({ checkpointer = null, deps = {} } = {}) {
     const nodes = createGraphNodes(deps);

@@ -152,9 +152,18 @@ test("repoIndexer skips unchanged commits and re-indexes only modified files", a
         projectName: "App",
         defaultBranch: "main",
         latestCommitSha: "same-sha",
+        lastSuccessfulCommitSha: "same-sha",
         totalChunkCount: 3,
         status: "completed",
-        fileHashes: new Map(),
+        indexedFiles: [
+            {
+                filePath: "index.js",
+                contentHash: "h-idx",
+                chunkCount: 3,
+                commitSha: "same-sha",
+                indexVersion: "v1"
+            }
+        ],
         processingErrors: [],
         save: async function () { return this; }
     };
@@ -168,24 +177,31 @@ test("repoIndexer skips unchanged commits and re-indexes only modified files", a
                 owner: "acme",
                 name: "app",
                 defaultBranch: "main",
+                commitSha: "same-sha",
                 latestCommitSha: "same-sha",
                 languages: ["JavaScript"],
+                treeTruncated: false,
                 files: [{ filePath: "index.js", content: "console.log(1);" }],
+                discoveredFilePaths: ["index.js"],
+                failedFilePaths: [],
+                skippedFilePaths: [],
+                omittedFilePaths: [],
                 errors: []
             }),
-            upsertRepositoryChunks: async () => {
+            stageRepositoryChunks: async () => {
                 throw new Error("Should not re-embed unchanged commit");
             }
         }
     });
     assert.equal(unchangedRes.unchanged, true);
 
-    // Now simulate updated commit with one changed file & one deleted file
-    let capturedArgs = null;
-    savedState.fileHashes = new Map([
-        ["a.js", "old-hash"],
-        ["deleted.js", "del-hash"]
-    ]);
+    // Now simulate updated commit with one changed file & one confirmed deleted file
+    let stagedArgs = null;
+    let cleanupArgs = null;
+    savedState.indexedFiles = [
+        { filePath: "a.js", contentHash: "old-hash", chunkCount: 2, commitSha: "same-sha" },
+        { filePath: "deleted.js", contentHash: "del-hash", chunkCount: 1, commitSha: "same-sha" }
+    ];
     const updatedRes = await indexRepository("repo1", {
         deps: {
             RepositoryModel: MockRepoModel,
@@ -193,20 +209,40 @@ test("repoIndexer skips unchanged commits and re-indexes only modified files", a
                 owner: "acme",
                 name: "app",
                 defaultBranch: "main",
+                commitSha: "new-sha",
                 latestCommitSha: "new-sha",
                 languages: ["JavaScript"],
+                treeTruncated: false,
                 files: [{ filePath: "a.js", content: "function fresh() { return 42; }" }],
+                discoveredFilePaths: ["a.js"],
+                failedFilePaths: [],
+                skippedFilePaths: [],
+                omittedFilePaths: [],
                 errors: []
             }),
-            upsertRepositoryChunks: async (args) => {
-                capturedArgs = args;
-                return { upsertedCount: args.chunks.length, deletedFilesCount: 2 };
+            stageRepositoryChunks: async (args) => {
+                stagedArgs = args;
+                return {
+                    stagedCount: args.chunks.length,
+                    stagedPointIds: args.chunks.map((_, i) => `pt-${i}`),
+                    embeddingModel: "gemini-embedding-001",
+                    embeddingDimension: 4
+                };
+            },
+            activateStagedVersion: async () => true,
+            deleteStagedVersion: async () => true,
+            cleanupObsoleteRepositoryVectors: async (args) => {
+                cleanupArgs = args;
+                return { deletedFilesCount: 1, replacedFilesCleanedCount: 1 };
             }
         }
     });
     assert.equal(updatedRes.unchanged, false);
-    assert.deepEqual(capturedArgs.removedFilePaths, ["deleted.js"]);
-    assert.deepEqual(capturedArgs.changedFilePaths, ["a.js"]);
+    assert.deepEqual(cleanupArgs.confirmedDeletedFilePaths, ["deleted.js"]);
+    assert.deepEqual(cleanupArgs.replacedFilePaths, ["a.js"]);
+    assert.equal(stagedArgs.chunks.length > 0, true);
+    assert.equal(savedState.indexedFiles.length, 1);
+    assert.equal(savedState.indexedFiles[0].filePath, "a.js");
 });
 
 test("deterministic weighted technical and behavioral score calculations", () => {

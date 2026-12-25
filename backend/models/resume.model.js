@@ -81,5 +81,8 @@ const Resumeschema = new mongoose.Schema({
     }
 },{ timestamps:true });
 
+// Deterministic cursor pagination index for candidate resume vault
+Resumeschema.index({ userId: 1, createdAt: -1, _id: -1 });
+
 const Resume = mongoose.model("Resume",Resumeschema);
 module.exports = Resume;

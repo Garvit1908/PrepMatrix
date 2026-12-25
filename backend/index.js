@@ -1,8 +1,11 @@
+const http = require("http");
 const express = require("express");
 const mongoose = require("mongoose");
 const app = express();
+const server = http.createServer(app);
 require("dotenv").config();
 const dbconnect = require("./config/db");
+const { attachLiveInterviewWS } = require("./services/liveInterview.service");
 
 const PORT = process.env.PORT || 4000;
 
@@ -87,16 +90,18 @@ app.use((err, req, res, next) => {
 
 
 
+attachLiveInterviewWS(server);
+
 dbconnect()
 .then(()=>{
-    app.listen(PORT,()=>{
-        console.log(`server is listening at ${PORT}`);
+    server.listen(PORT,()=>{
+        console.log(`server is listening at ${PORT} (HTTP + Live Voice WS)`);
     });
 })
 .catch((err)=>{
     console.error(`MongoDB connection error on startup: ${err.message}`);
     console.warn(`Tip: If using MongoDB Atlas, make sure your IP is whitelisted (Network Access -> Add 0.0.0.0/0 or current IP).`);
-    app.listen(PORT,()=>{
+    server.listen(PORT,()=>{
         console.log(`server is listening at ${PORT} (Database pending connection)`);
     });
 });
