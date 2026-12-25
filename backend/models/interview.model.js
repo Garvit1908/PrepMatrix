@@ -39,7 +39,7 @@ const TurnSchema = new mongoose.Schema(
         },
         contextSource: {
             type: String,
-            enum: ["resume", "github", "combined", "fallback_resume"],
+            enum: ["resume", "github", "combined", "fallback_resume", "unavailable"],
             default: "resume"
         },
         retrievedContext: {
@@ -171,9 +171,30 @@ const InterviewSchema = new mongoose.Schema(
             type: Number,
             default: 1
         },
-        // Atomic lock preventing duplicate concurrent answer submissions from advancing multiple turns
+        // Lease-based atomic lock preventing duplicate concurrent submissions & recovering crashed locks
+        // (Deliberately NO TTL index so interviews are never auto-deleted on lock expiry.)
         pendingTurnLock: {
             type: Number,
+            default: null
+        },
+        lockId: {
+            type: String,
+            default: null
+        },
+        lockedAt: {
+            type: Date,
+            default: null
+        },
+        lockExpiresAt: {
+            type: Date,
+            default: null
+        },
+        requestId: {
+            type: String,
+            default: null
+        },
+        lastSubmissionKey: {
+            type: String,
             default: null
         },
         maxTurns: {
@@ -211,6 +232,9 @@ const InterviewSchema = new mongoose.Schema(
     },
     { timestamps: true }
 );
+
+// Deterministic cursor pagination index for interview history
+InterviewSchema.index({ userId: 1, createdAt: -1, _id: -1 });
 
 const Interview = mongoose.model("Interview", InterviewSchema);
 

@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from 'react';
-import { History, Award, CheckCircle2, AlertTriangle, Trash2, Calendar, ArrowRight, Loader2 } from 'lucide-react';
+import React, { useState, useEffect, useCallback } from 'react';
+import { History, Trash2, Loader2 } from 'lucide-react';
 import { interviewApi } from '../services/api';
 
 export default function InterviewHistory({ user, onRequireAuth, onLaunchNew }) {
@@ -7,32 +7,42 @@ export default function InterviewHistory({ user, onRequireAuth, onLaunchNew }) {
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
 
-  const fetchHistory = async () => {
-    if (!user) return;
+  const fetchHistory = useCallback(async () => {
     setLoading(true);
+    setErrorMsg('');
     try {
       const res = await interviewApi.getMyInterviews();
       if (res.data?.success) {
         setInterviews(res.data.interviews || []);
       }
     } catch (err) {
-      setErrorMsg('Failed to load interview history');
+      setErrorMsg(err.response?.data?.message || 'Failed to load interview history');
     } finally {
       setLoading(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
-    if (user) {
-      fetchHistory();
-    } else {
-      setInterviews([]);
-    }
+    if (!user) return undefined;
+    let active = true;
+    interviewApi
+      .getMyInterviews()
+      .then((res) => {
+        if (active && res.data?.success) {
+          setInterviews(res.data.interviews || []);
+        }
+      })
+      .catch((err) => {
+        if (active) setErrorMsg(err.response?.data?.message || 'Failed to load interview history');
+      });
+    return () => {
+      active = false;
+    };
   }, [user]);
 
   const handleDelete = async (id) => {
     if (!user) {
-      onRequireAuth && onRequireAuth();
+      if (onRequireAuth) onRequireAuth();
       return;
     }
     if (!window.confirm('Delete this interview record?')) return;
@@ -40,9 +50,11 @@ export default function InterviewHistory({ user, onRequireAuth, onLaunchNew }) {
       await interviewApi.deleteInterview(id);
       fetchHistory();
     } catch (err) {
-      alert('Failed to delete interview record');
+      setErrorMsg(err.response?.data?.message || 'Failed to delete interview record');
     }
   };
+
+  const visibleInterviews = user ? interviews : [];
 
   return (
     <div style={{ padding: '2rem 0 5rem' }}>
@@ -64,6 +76,20 @@ export default function InterviewHistory({ user, onRequireAuth, onLaunchNew }) {
           </button>
         </div>
 
+        {errorMsg && user && (
+          <div style={{
+            background: 'rgba(244, 63, 94, 0.14)',
+            border: '1px solid rgba(244, 63, 94, 0.4)',
+            color: '#fca5a5',
+            padding: '0.85rem 1.25rem',
+            borderRadius: '10px',
+            marginBottom: '1.25rem',
+            fontSize: '0.9rem'
+          }}>
+            {errorMsg}
+          </div>
+        )}
+
         {/* Unauthenticated State */}
         {!user ? (
           <div className="glass-card" style={{ textAlign: 'center', padding: '4rem 2rem' }}>
@@ -80,7 +106,7 @@ export default function InterviewHistory({ user, onRequireAuth, onLaunchNew }) {
           <div style={{ textAlign: 'center', padding: '4rem 0' }}>
             <Loader2 size={36} className="animate-spin" color="#38bdf8" style={{ margin: '0 auto' }} />
           </div>
-        ) : (!interviews || interviews.length === 0) ? (
+        ) : (!visibleInterviews || visibleInterviews.length === 0) ? (
           <div className="glass-card" style={{ textAlign: 'center', padding: '4rem 2rem' }}>
             <History size={48} color="#64748b" style={{ margin: '0 auto 1rem' }} />
             <h3 style={{ fontSize: '1.25rem', fontWeight: 700, marginBottom: '0.5rem' }}>No interview history found</h3>
@@ -93,7 +119,7 @@ export default function InterviewHistory({ user, onRequireAuth, onLaunchNew }) {
           </div>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-            {interviews.map((item) => (
+            {visibleInterviews.map((item) => (
               <div key={item._id} className="glass-card" style={{ padding: '1.25rem 1.75rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '1.25rem' }}>
                   <div style={{

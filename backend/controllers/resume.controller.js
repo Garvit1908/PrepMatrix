@@ -2,6 +2,7 @@ const { PDFParse } = require("pdf-parse");
 const Resume = require("../models/resume.model");
 const { extractStructuredResume } = require("../utils/aiservice");
 const { scoreResumeAgainstJD } = require("../services/atsScorer.service");
+const { parsePaginationParams, buildCursorQuery, formatCursorPage } = require("../utils/pagination");
 
 /**
  * POST /api/v1/resume/upload
@@ -100,14 +101,21 @@ const uploadResume = async (req, res) => {
 const getMyResumes = async (req, res) => {
     try {
         const userId = req.user.id;
-        const resumes = await Resume.find({ userId })
+        const { limit, cursor } = parsePaginationParams(req.query, { defaultLimit: 50, maxLimit: 100 });
+        const query = { userId, ...buildCursorQuery(cursor) };
+
+        const rows = await Resume.find(query)
             .select("filename filesize atsScore targetJobDescription createdAt parsedData.personalInfo parsedData.skills")
-            .sort({ createdAt: -1 });
+            .sort({ createdAt: -1, _id: -1 })
+            .limit(limit + 1)
+            .lean();
+
+        const page = formatCursorPage(rows, limit);
 
         // Deduplicate in response by filename (keeps the most recent record)
         const seenFilenames = new Set();
         const uniqueResumes = [];
-        for (const r of resumes) {
+        for (const r of page.items) {
             if (!seenFilenames.has(r.filename)) {
                 seenFilenames.add(r.filename);
                 uniqueResumes.push(r);
@@ -117,7 +125,9 @@ const getMyResumes = async (req, res) => {
         return res.status(200).json({
             success: true,
             count: uniqueResumes.length,
-            resumes: uniqueResumes
+            resumes: uniqueResumes,
+            nextCursor: page.nextCursor,
+            hasMore: page.hasMore
         });
 
     } catch (error) {

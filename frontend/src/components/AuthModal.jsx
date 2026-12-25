@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { X, Mail, Lock, User, ArrowRight, ShieldCheck, Loader2 } from 'lucide-react';
+import { X, Mail, Lock, User, ShieldCheck, Loader2 } from 'lucide-react';
 import { authApi } from '../services/api';
 
 export default function AuthModal({ isOpen, initialMode = 'login', onClose, onAuthSuccess }) {
@@ -13,14 +13,6 @@ export default function AuthModal({ isOpen, initialMode = 'login', onClose, onAu
   const [password, setPassword] = useState('');
   const [name, setName] = useState('');
   const [otp, setOtp] = useState('');
-
-  useEffect(() => {
-    if (isOpen) {
-      setMode(initialMode);
-      setError('');
-      setSuccessMsg('');
-    }
-  }, [isOpen, initialMode]);
 
   // Google GSI Initialization
   useEffect(() => {
@@ -80,7 +72,7 @@ export default function AuthModal({ isOpen, initialMode = 'login', onClose, onAu
       }, 150);
       return () => clearInterval(interval);
     }
-  }, [isOpen, mode]);
+  }, [isOpen, mode, onAuthSuccess, onClose]);
 
   if (!isOpen) return null;
 
@@ -411,8 +403,8 @@ export default function AuthModal({ isOpen, initialMode = 'login', onClose, onAu
                   try {
                     await authApi.resendOtp({ email });
                     setSuccessMsg('A new OTP has been dispatched to your email.');
-                  } catch (e) {
-                    setError('Cooldown active. Please wait 60 seconds.');
+                  } catch (err) {
+                    setError(err.response?.data?.message || 'Cooldown active. Please wait 60 seconds.');
                   }
                 }} 
                 style={{ color: '#f97316', cursor: 'pointer', fontWeight: 600 }}

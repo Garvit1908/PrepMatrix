@@ -24,6 +24,7 @@ const STATUS_BADGE = {
   chunking: 'badge-indigo',
   embedding: 'badge-indigo',
   completed: 'badge-emerald',
+  partial: 'badge-orange',
   failed: 'badge-rose'
 };
 
@@ -44,18 +45,13 @@ export default function GitHubRepositories({
   const [errorMsg, setErrorMsg] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
 
-  useEffect(() => {
-    if (resumes.length > 0 && !selectedResumeId) {
-      setSelectedResumeId(resumes[0]._id);
-    }
-  }, [resumes, selectedResumeId]);
-
+  const effectiveResumeId = selectedResumeId || (resumes[0]?._id ?? '');
   const hasActiveJobs = repositories.some((r) => ACTIVE_STATUSES.has(r.status));
 
   const pollActive = useCallback(() => {
     if (!user || !hasActiveJobs) return undefined;
     const timer = setInterval(() => {
-      onRefreshRepositories && onRefreshRepositories();
+      if (onRefreshRepositories) onRefreshRepositories();
     }, 3000);
     return () => clearInterval(timer);
   }, [user, hasActiveJobs, onRefreshRepositories]);
@@ -65,7 +61,7 @@ export default function GitHubRepositories({
   const handleConnect = async (e) => {
     e.preventDefault();
     if (!user) {
-      onRequireAuth && onRequireAuth();
+      if (onRequireAuth) onRequireAuth();
       return;
     }
     setErrorMsg('');
@@ -74,13 +70,13 @@ export default function GitHubRepositories({
     try {
       const res = await repositoryApi.connect({
         repositoryUrl: repoUrl.trim(),
-        resumeId: selectedResumeId || null,
+        resumeId: effectiveResumeId || null,
         projectName: projectName.trim()
       });
       setSuccessMsg(res.data?.message || 'Repository connected and queued for indexing.');
       setRepoUrl('');
       setProjectName('');
-      onRefreshRepositories && onRefreshRepositories();
+      if (onRefreshRepositories) onRefreshRepositories();
     } catch (err) {
       setErrorMsg(err.response?.data?.message || 'Could not connect repository.');
     } finally {
@@ -90,7 +86,7 @@ export default function GitHubRepositories({
 
   const handleQuickImport = async (item) => {
     if (!user) {
-      onRequireAuth && onRequireAuth();
+      if (onRequireAuth) onRequireAuth();
       return;
     }
     setErrorMsg('');
@@ -103,7 +99,7 @@ export default function GitHubRepositories({
         projectName: item.name
       });
       setSuccessMsg(`Connected ${item.fullName}. Indexing has started.`);
-      onRefreshRepositories && onRefreshRepositories();
+      if (onRefreshRepositories) onRefreshRepositories();
     } catch (err) {
       setErrorMsg(err.response?.data?.message || `Could not import ${item.fullName}.`);
     } finally {
@@ -118,7 +114,7 @@ export default function GitHubRepositories({
     try {
       await repositoryApi.reindex(repo._id, force);
       setSuccessMsg(`Started ${force ? 'full' : 'incremental'} re-indexing for ${repo.owner}/${repo.name}.`);
-      onRefreshRepositories && onRefreshRepositories();
+      if (onRefreshRepositories) onRefreshRepositories();
     } catch (err) {
       setErrorMsg(err.response?.data?.message || 'Failed to start re-indexing.');
     } finally {
@@ -134,7 +130,7 @@ export default function GitHubRepositories({
     try {
       await repositoryApi.delete(repo._id);
       setSuccessMsg(`Removed ${repo.owner}/${repo.name}.`);
-      onRefreshRepositories && onRefreshRepositories();
+      if (onRefreshRepositories) onRefreshRepositories();
     } catch (err) {
       setErrorMsg(err.response?.data?.message || 'Failed to remove repository.');
     } finally {
@@ -160,8 +156,8 @@ export default function GitHubRepositories({
               Connect public GitHub projects so your mock interviewer can ground technical questions and evaluations in your real source code.
             </p>
           </div>
-          {repositories.some((r) => r.status === 'completed') && (
-            <button onClick={() => onStartCodeInterview && onStartCodeInterview()} className="btn btn-primary">
+          {repositories.some((r) => r.status === 'completed' || r.status === 'partial') && (
+            <button onClick={() => { if (onStartCodeInterview) onStartCodeInterview(); }} className="btn btn-primary">
               <Sparkles size={16} /> Start Code-Based Interview <ArrowRight size={16} />
             </button>
           )}
@@ -259,7 +255,7 @@ export default function GitHubRepositories({
                     Associate with Resume (optional)
                   </label>
                   <select
-                    value={selectedResumeId}
+                    value={effectiveResumeId}
                     onChange={(e) => setSelectedResumeId(e.target.value)}
                     className="select-field"
                   >
@@ -414,6 +410,19 @@ export default function GitHubRepositories({
                               {lang}
                             </span>
                           ))}
+                        </div>
+                      )}
+
+                      {repo.failedFilePaths?.length > 0 && (
+                        <div style={{
+                          fontSize: '0.75rem',
+                          color: '#fde68a',
+                          background: 'rgba(245, 158, 11, 0.1)',
+                          border: '1px solid rgba(245, 158, 11, 0.25)',
+                          padding: '0.45rem 0.7rem',
+                          borderRadius: '8px'
+                        }}>
+                          {repo.failedFilePaths.length} file(s) failed to download; previous vectors preserved. Retry re-index.
                         </div>
                       )}
 

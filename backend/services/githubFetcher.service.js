@@ -84,9 +84,6 @@ function getHeaders() {
     return headers;
 }
 
-/**
- * Classifies and prioritizes source files so architecture-critical files are always indexed first.
- */
 function scoreFilePriority(filePath) {
     const lower = filePath.toLowerCase();
     const base = path.basename(lower);
@@ -103,28 +100,29 @@ function scoreFilePriority(filePath) {
     return 60;
 }
 
-function shouldIncludeFile(entry, maxFileBytes) {
-    if (!entry || entry.type !== "blob" || !entry.path) return false;
-    if (typeof entry.size === "number" && entry.size > maxFileBytes) return false;
-    if (entry.size === 0) return false;
+function classifyExclusionReason(entry, maxFileBytes) {
+    if (!entry || entry.type !== "blob" || !entry.path) return "non_blob";
+    if (entry.size === 0) return "empty";
+    if (typeof entry.size === "number" && entry.size > maxFileBytes) return "exceeds_file_size";
 
     const normalized = entry.path.replace(/\\/g, "/");
     const lower = normalized.toLowerCase();
     const base = path.basename(lower);
 
-    if (IGNORED_DIRS.some((dir) => lower.startsWith(dir) || lower.includes(`/${dir}`))) {
-        return false;
-    }
-
-    if (IGNORED_FILES.has(base)) return false;
-    if (base.endsWith(".min.js") || base.endsWith(".min.css") || base.endsWith(".bundle.js")) return false;
-    if (isSensitiveFilePath(normalized)) return false;
+    if (IGNORED_DIRS.some((dir) => lower.startsWith(dir) || lower.includes(`/${dir}`))) return "ignored_dir";
+    if (IGNORED_FILES.has(base)) return "ignored_lockfile";
+    if (base.endsWith(".min.js") || base.endsWith(".min.css") || base.endsWith(".bundle.js")) return "minified";
+    if (isSensitiveFilePath(normalized)) return "sensitive_file";
 
     const ext = path.extname(base);
-    if (IGNORED_EXTENSIONS.has(ext)) return false;
+    if (IGNORED_EXTENSIONS.has(ext)) return "ignored_extension";
 
-    if (SPECIAL_FILENAMES.has(base)) return true;
-    return SUPPORTED_EXTENSIONS.has(ext);
+    if (SPECIAL_FILENAMES.has(base) || SUPPORTED_EXTENSIONS.has(ext)) return null;
+    return "unsupported_extension";
+}
+
+function shouldIncludeFile(entry, maxFileBytes) {
+    return classifyExclusionReason(entry, maxFileBytes) === null;
 }
 
 function isBinaryContent(bufferOrString) {
@@ -157,7 +155,6 @@ async function requestWithRetry(httpClient, url, config, retries = 2) {
     for (let attempt = 0; attempt <= retries; attempt += 1) {
         try {
             const res = await httpClient.get(url, config);
-            // Some HTTP clients resolve 3xx instead of rejecting when maxRedirects: 0
             if (res && [301, 302, 303, 307, 308].includes(res.status)) {
                 const redirectErr = new Error(`Redirect blocked (${res.status})`);
                 redirectErr.response = { status: res.status, headers: res.headers || {} };
@@ -179,9 +176,6 @@ async function requestWithRetry(httpClient, url, config, retries = 2) {
     throw lastError;
 }
 
-/**
- * Concurrency-limited mapper so we never blast GitHub with unbounded parallel requests.
- */
 async function mapWithConcurrency(items, concurrency, worker) {
     const results = new Array(items.length);
     let nextIndex = 0;
@@ -202,6 +196,7 @@ async function mapWithConcurrency(items, concurrency, worker) {
 /**
  * Fetches metadata, latest commit SHA, filtered tree, and prioritized source file contents
  * directly in memory via trusted GitHub REST API endpoints. Never clones to disk or executes code.
+ * Distinguishes clearly between fetched, skipped/omitted, failed, and confirmed-deleted paths.
  */
 async function fetchRepositorySnapshot({
     owner,
@@ -258,11 +253,17 @@ async function fetchRepositorySnapshot({
                 owner,
                 name,
                 defaultBranch,
+                commitSha: "",
                 latestCommitSha: "",
                 languages: repoMeta.language ? [repoMeta.language] : [],
                 treeTruncated: false,
-                skippedFilesCount: 0,
+                complete: true,
                 files: [],
+                discoveredFilePaths: [],
+                failedFilePaths: [],
+                skippedFilePaths: [],
+                omittedFilePaths: [],
+                skippedFilesCount: 0,
                 errors: ["Repository appears to be empty (no commits found on default branch)."]
             };
         }
@@ -301,27 +302,44 @@ async function fetchRepositorySnapshot({
     const allEntries = Array.isArray(treeData?.tree) ? treeData.tree : [];
     const treeTruncated = Boolean(treeData?.truncated);
 
-    const eligible = allEntries.filter((entry) => shouldIncludeFile(entry, limits.maxFileBytes));
-    const skippedFilesCount = Math.max(allEntries.filter((e) => e.type === "blob").length - eligible.length, 0);
+    const eligible = [];
+    const skippedFilePaths = [];
+    const discoveredFilePaths = [];
 
-    // Sort by architectural priority so critical source files are fetched first
-    eligible.sort((a, b) => scoreFilePriority(b.path) - scoreFilePriority(a.path));
+    for (const entry of allEntries) {
+        if (!entry || entry.type !== "blob" || !entry.path) continue;
+        const normalizedPath = entry.path.replace(/\\/g, "/");
+        discoveredFilePaths.push(normalizedPath);
+
+        if (shouldIncludeFile(entry, limits.maxFileBytes)) {
+            eligible.push({ ...entry, normalizedPath });
+        } else {
+            skippedFilePaths.push(normalizedPath);
+        }
+    }
+
+    eligible.sort((a, b) => scoreFilePriority(b.normalizedPath) - scoreFilePriority(a.normalizedPath));
 
     const selected = [];
+    const omittedFilePaths = [];
     let runningBytes = 0;
+
     for (const entry of eligible) {
-        if (selected.length >= limits.maxFiles) break;
         const size = typeof entry.size === "number" ? entry.size : 0;
-        if (runningBytes + size > limits.maxTotalBytes) continue;
+        if (selected.length >= limits.maxFiles || runningBytes + size > limits.maxTotalBytes) {
+            omittedFilePaths.push(entry.normalizedPath);
+            continue;
+        }
         selected.push(entry);
         runningBytes += size;
     }
 
-    // 5. Fetch contents with controlled concurrency via trusted GitHub git/blobs endpoint
     const errors = [];
     if (treeTruncated) {
         errors.push("GitHub tree response was truncated due to repository size; indexed prioritized subset.");
     }
+
+    const failedFilePaths = [];
 
     const fetchedResults = await mapWithConcurrency(selected, limits.concurrency, async (entry) => {
         try {
@@ -332,38 +350,57 @@ async function fetchRepositorySnapshot({
                 2
             );
             const data = blobRes.data;
-            if (!data || !data.content) return null;
+            if (!data || !data.content) {
+                failedFilePaths.push(entry.normalizedPath);
+                errors.push(`Empty blob payload for ${entry.normalizedPath}`);
+                return null;
+            }
 
-            const decoded = data.encoding === "base64"
-                ? Buffer.from(data.content.replace(/\s+/g, ""), "base64").toString("utf8")
-                : String(data.content);
+            const decoded =
+                data.encoding === "base64"
+                    ? Buffer.from(data.content.replace(/\s+/g, ""), "base64").toString("utf8")
+                    : String(data.content);
 
-            if (isBinaryContent(decoded)) return null;
-            if (Buffer.byteLength(decoded, "utf8") > limits.maxFileBytes) return null;
+            if (isBinaryContent(decoded)) {
+                skippedFilePaths.push(entry.normalizedPath);
+                return null;
+            }
+            if (Buffer.byteLength(decoded, "utf8") > limits.maxFileBytes) {
+                omittedFilePaths.push(entry.normalizedPath);
+                return null;
+            }
 
             return {
-                filePath: entry.path.replace(/\\/g, "/"),
+                filePath: entry.normalizedPath,
                 sha: entry.sha,
                 size: entry.size || Buffer.byteLength(decoded, "utf8"),
                 content: decoded
             };
         } catch (err) {
-            errors.push(`Skipped ${entry.path}: ${err.message}`);
+            failedFilePaths.push(entry.normalizedPath);
+            errors.push(`Failed to fetch ${entry.normalizedPath}: ${createHttpErrorMessage(err, "blob fetch")}`);
             return null;
         }
     });
 
     const files = fetchedResults.filter(Boolean);
+    const complete = failedFilePaths.length === 0 && !treeTruncated;
 
     return {
         owner,
         name,
         defaultBranch,
+        commitSha: latestCommitSha,
         latestCommitSha,
         languages,
         treeTruncated,
-        skippedFilesCount: skippedFilesCount + Math.max(eligible.length - selected.length, 0),
+        complete,
         files,
+        discoveredFilePaths,
+        failedFilePaths,
+        skippedFilePaths,
+        omittedFilePaths,
+        skippedFilesCount: skippedFilePaths.length + omittedFilePaths.length,
         errors
     };
 }
@@ -371,6 +408,7 @@ async function fetchRepositorySnapshot({
 module.exports = {
     fetchRepositorySnapshot,
     shouldIncludeFile,
+    classifyExclusionReason,
     scoreFilePriority,
     mapWithConcurrency,
     getLimits,

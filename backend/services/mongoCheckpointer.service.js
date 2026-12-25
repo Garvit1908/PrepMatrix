@@ -137,6 +137,26 @@ class MongoCheckpointSaver extends BaseCheckpointSaver {
         if (!threadId) return;
         await GraphCheckpoint.deleteMany({ threadId });
     }
+
+    /**
+     * Safely prunes historical checkpoints for a thread while ALWAYS keeping the newest
+     * `keepLast` checkpoints (never deletes the active checkpoint).
+     */
+    async pruneThreadCheckpoints(threadId, keepLast = 3) {
+        if (!threadId || keepLast < 1) return 0;
+        const recent = await GraphCheckpoint.find({ threadId })
+            .sort({ createdAt: -1, _id: -1 })
+            .limit(keepLast)
+            .select("_id")
+            .lean();
+        if (recent.length < keepLast) return 0;
+        const keepIds = recent.map((d) => d._id);
+        const res = await GraphCheckpoint.deleteMany({
+            threadId,
+            _id: { $nin: keepIds }
+        });
+        return res?.deletedCount || 0;
+    }
 }
 
 module.exports = { MongoCheckpointSaver };

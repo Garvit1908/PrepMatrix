@@ -5,6 +5,7 @@ const Resume = require("../models/resume.model");
 const { parseGitHubRepoUrl, extractGitHubUrlsFromText } = require("../utils/githubUrl");
 const { enqueueRepositoryIndexing } = require("../services/repoIndexer.service");
 const { deleteRepositoryVectors } = require("../services/vectorStore.service");
+const { parsePaginationParams, buildCursorQuery, formatCursorPage } = require("../utils/pagination");
 
 const createRepoSchema = z
     .object({
@@ -48,7 +49,7 @@ const connectRepository = async (req, res) => {
             if (!mongoose.isValidObjectId(resumeId)) {
                 return res.status(400).json({ success: false, message: "Invalid resumeId" });
             }
-            const resume = await Resume.findOne({ _id: resumeId, userId }).select("_id");
+            const resume = await Resume.findOne({ _id: resumeId, userId }).select("_id").lean();
             if (!resume) {
                 return res.status(404).json({ success: false, message: "Referenced resume not found" });
             }
@@ -104,23 +105,29 @@ const connectRepository = async (req, res) => {
 
 /**
  * GET /api/v1/repositories
- * Lists candidate's connected repositories plus GitHub repo links detected in their resumes.
+ * Lists candidate's connected repositories (supports backward-compatible cursor pagination)
+ * plus GitHub repo links detected in their resumes.
  */
 const listRepositories = async (req, res) => {
     try {
         const userId = req.user.id;
-        const [repos, resumes] = await Promise.all([
-            Repository.find({ userId })
-                .select("-fileHashes")
+        const { limit, cursor } = parsePaginationParams(req.query, { defaultLimit: 50, maxLimit: 100 });
+        const query = { userId, ...buildCursorQuery(cursor) };
+
+        const [rawRepos, resumes] = await Promise.all([
+            Repository.find(query)
+                .select("-fileHashes -indexedFiles")
                 .populate("resumeId", "filename parsedData.projects")
-                .sort({ updatedAt: -1 })
+                .sort({ createdAt: -1, _id: -1 })
+                .limit(limit + 1)
                 .lean(),
             Resume.find({ userId })
                 .select("filename rawText parsedData.personalInfo.github parsedData.projects")
                 .lean()
         ]);
 
-        const connectedKeys = new Set(repos.map((r) => `${r.owner}/${r.name}`.toLowerCase()));
+        const page = formatCursorPage(rawRepos, limit);
+        const connectedKeys = new Set(page.items.map((r) => `${r.owner}/${r.name}`.toLowerCase()));
         const detectedFromResumes = [];
         const seenDetected = new Set();
 
@@ -148,8 +155,10 @@ const listRepositories = async (req, res) => {
 
         return res.status(200).json({
             success: true,
-            count: repos.length,
-            repositories: repos,
+            count: page.items.length,
+            repositories: page.items,
+            nextCursor: page.nextCursor,
+            hasMore: page.hasMore,
             detectedFromResumes
         });
     } catch (err) {
@@ -170,7 +179,8 @@ const getRepository = async (req, res) => {
         }
         const repo = await Repository.findOne({ _id: req.params.id, userId: req.user.id })
             .select("-fileHashes")
-            .populate("resumeId", "filename");
+            .populate("resumeId", "filename")
+            .lean();
 
         if (!repo) {
             return res.status(404).json({ success: false, message: "Repository not found" });
@@ -191,7 +201,8 @@ const getRepositoryStatus = async (req, res) => {
             return res.status(400).json({ success: false, message: "Invalid repository id" });
         }
         const repo = await Repository.findOne({ _id: req.params.id, userId: req.user.id })
-            .select("status progressMessage indexedFileCount totalChunkCount latestCommitSha processingErrors lastIndexedAt languages skippedFilesCount redactedSecretsCount treeTruncated");
+            .select("status progressMessage indexedFileCount totalChunkCount latestCommitSha latestSeenCommitSha lastSuccessfulCommitSha failedFilePaths processingErrors lastAttemptedAt lastSuccessfulAt lastIndexedAt languages skippedFilesCount redactedSecretsCount treeTruncated embeddingModel embeddingDimension")
+            .lean();
 
         if (!repo) {
             return res.status(404).json({ success: false, message: "Repository not found" });

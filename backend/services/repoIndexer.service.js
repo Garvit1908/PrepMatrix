@@ -1,14 +1,42 @@
+const crypto = require("crypto");
 const Repository = require("../models/repository.model");
 const { fetchRepositorySnapshot } = require("./githubFetcher.service");
 const { redactSecrets } = require("./secretRedactor.service");
 const { chunkSourceFile, sha256 } = require("./codeChunker.service");
-const { upsertRepositoryChunks } = require("./vectorStore.service");
+const {
+    stageRepositoryChunks,
+    activateStagedVersion,
+    deleteStagedVersion,
+    cleanupObsoleteRepositoryVectors
+} = require("./vectorStore.service");
 
 const inFlightJobs = new Set();
 
+function readPreviousFilesMap(repo) {
+    if (typeof repo.getIndexedFilesMap === "function") {
+        return repo.getIndexedFilesMap();
+    }
+    const map = new Map();
+    if (Array.isArray(repo.indexedFiles)) {
+        for (const entry of repo.indexedFiles) {
+            if (entry?.filePath) {
+                map.set(entry.filePath, { ...entry });
+            }
+        }
+    }
+    return map;
+}
+
 /**
- * Indexes (or incrementally re-indexes) a GitHub repository asynchronously.
- * Uses commit SHA caching and per-file SHA-256 content hashes to avoid re-embedding unchanged files.
+ * Safely indexes (or incrementally re-indexes) a GitHub repository.
+ * - Uses subdocument array `indexedFiles` (safe for dotted paths in Mongoose).
+ * - Never treats failed downloads or truncated/omitted files as deleted.
+ * - Tracks exact per-file `chunkCount` and derives `totalChunkCount` by summing active files.
+ * - Stages new Qdrant vectors FIRST, activates only after upsert succeeds, persists MongoDB
+ *   metadata, and cleans up obsolete vectors last (never deletes valid vectors on failure!).
+ *
+ * Note: MongoDB and Qdrant do not share a distributed transaction; staged versioning +
+ * rollback cleanup makes retries idempotent and preserves previously active searchable vectors.
  */
 async function indexRepository(repositoryId, { force = false, deps = {} } = {}) {
     const repoKey = String(repositoryId);
@@ -20,17 +48,28 @@ async function indexRepository(repositoryId, { force = false, deps = {} } = {}) 
 
     const RepoModel = deps.RepositoryModel || Repository;
     const fetchFn = deps.fetchRepositorySnapshot || fetchRepositorySnapshot;
-    const upsertFn = deps.upsertRepositoryChunks || upsertRepositoryChunks;
+    const stageFn = deps.stageRepositoryChunks || stageRepositoryChunks;
+    const activateFn = deps.activateStagedVersion || activateStagedVersion;
+    const deleteStagedFn = deps.deleteStagedVersion || deleteStagedVersion;
+    const cleanupFn = deps.cleanupObsoleteRepositoryVectors || cleanupObsoleteRepositoryVectors;
 
-    let repo;
+    let repo = null;
+    let stagedVersion = null;
+    let stageActivated = false;
+
     try {
         repo = await RepoModel.findById(repositoryId);
         if (!repo) {
             return { skipped: true, reason: "Repository record not found." };
         }
 
-        // Phase 1: Fetching from GitHub REST API
+        // Preserve previous authoritative state BEFORE overwriting status with "fetching"
+        const previousStatus = repo.status;
+        const previousSuccessfulCommitSha = repo.lastSuccessfulCommitSha || repo.latestCommitSha || "";
+        const previousFilesMap = readPreviousFilesMap(repo);
+
         repo.status = "fetching";
+        repo.lastAttemptedAt = new Date();
         repo.progressMessage = "Fetching repository metadata and source files from GitHub...";
         repo.processingErrors = [];
         await repo.save();
@@ -40,24 +79,41 @@ async function indexRepository(repositoryId, { force = false, deps = {} } = {}) 
             name: repo.name
         });
 
-        repo.defaultBranch = snapshot.defaultBranch;
-        repo.languages = snapshot.languages;
-        repo.treeTruncated = Boolean(snapshot.treeTruncated);
-        repo.skippedFilesCount = snapshot.skippedFilesCount || 0;
+        const snapshotCommitSha = snapshot.commitSha || snapshot.latestCommitSha || "";
+        const failedSet = new Set(snapshot.failedFilePaths || []);
+        const discoveredSet = new Set(
+            Array.isArray(snapshot.discoveredFilePaths)
+                ? snapshot.discoveredFilePaths
+                : (snapshot.files || []).map((f) => f.filePath)
+        );
+        const omittedSet = new Set(snapshot.omittedFilePaths || []);
+        const skippedSet = new Set(snapshot.skippedFilePaths || []);
+        const treeTruncated = Boolean(snapshot.treeTruncated);
 
-        // Commit SHA short-circuit cache for unchanged repositories
+        repo.defaultBranch = snapshot.defaultBranch || repo.defaultBranch;
+        repo.languages = Array.isArray(snapshot.languages) ? snapshot.languages : repo.languages;
+        repo.treeTruncated = treeTruncated;
+        repo.skippedFilesCount = snapshot.skippedFilesCount || 0;
+        repo.latestSeenCommitSha = snapshotCommitSha;
+        repo.latestCommitSha = snapshotCommitSha;
+
+        // Same-commit short-circuit cache ONLY when prior indexing completed cleanly!
         if (
             !force &&
-            snapshot.latestCommitSha &&
-            repo.latestCommitSha === snapshot.latestCommitSha &&
-            repo.totalChunkCount > 0 &&
-            repo.status !== "failed"
+            snapshotCommitSha &&
+            previousStatus === "completed" &&
+            previousSuccessfulCommitSha === snapshotCommitSha &&
+            previousFilesMap.size > 0 &&
+            failedSet.size === 0 &&
+            !treeTruncated
         ) {
             repo.status = "completed";
+            repo.failedFilePaths = [];
             repo.progressMessage = "Repository is already up to date (commit unchanged).";
+            repo.lastSuccessfulAt = repo.lastSuccessfulAt || new Date();
             repo.lastIndexedAt = new Date();
             await repo.save();
-            return { skipped: false, unchanged: true, commitSha: snapshot.latestCommitSha };
+            return { skipped: false, unchanged: true, commitSha: snapshotCommitSha };
         }
 
         // Phase 2: Secret redaction & code-aware chunking
@@ -65,29 +121,40 @@ async function indexRepository(repositoryId, { force = false, deps = {} } = {}) 
         repo.progressMessage = `Chunking ${snapshot.files.length} source files and redacting secrets...`;
         await repo.save();
 
-        const previousHashes =
-            repo.fileHashes instanceof Map
-                ? Object.fromEntries(repo.fileHashes.entries())
-                : repo.fileHashes || {};
-
-        const nextHashes = {};
-        const changedFilePaths = [];
+        const nextVersion = `v-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
+        const nextFilesMap = new Map();
+        const replacedFilePaths = [];
         const newChunks = [];
         let totalRedactions = 0;
+        const now = new Date();
 
+        // 2a. Process successfully fetched files
         for (const file of snapshot.files) {
             const { redacted, redactionCount } = redactSecrets(file.content);
             totalRedactions += redactionCount;
 
             const currentFileHash = sha256(redacted);
-            nextHashes[file.filePath] = currentFileHash;
+            const prev = previousFilesMap.get(file.filePath);
 
-            if (!force && previousHashes[file.filePath] === currentFileHash) {
-                continue; // Unchanged file — reuse existing Qdrant embedding!
-            }
-
-            if (previousHashes[file.filePath] || force) {
-                changedFilePaths.push(file.filePath);
+            // Unchanged file with valid non-legacy chunk metadata — reuse existing Qdrant embeddings!
+            if (
+                !force &&
+                prev &&
+                !prev.legacy &&
+                prev.contentHash === currentFileHash &&
+                prev.chunkCount >= 0 &&
+                (prev.chunkCount > 0 || file.content.trim().length === 0)
+            ) {
+                nextFilesMap.set(file.filePath, {
+                    ...prev,
+                    filePath: file.filePath,
+                    contentHash: currentFileHash,
+                    chunkCount: Number(prev.chunkCount) || 0,
+                    commitSha: prev.commitSha || snapshotCommitSha,
+                    indexVersion: prev.indexVersion || repo.activeIndexVersion || "",
+                    lastIndexedAt: prev.lastIndexedAt || now
+                });
+                continue;
             }
 
             const fileChunks = chunkSourceFile({
@@ -99,63 +166,144 @@ async function indexRepository(repositoryId, { force = false, deps = {} } = {}) 
                 repositoryName: repo.name,
                 repositoryOwner: repo.owner,
                 projectName: repo.projectName || repo.name,
-                commitSha: snapshot.latestCommitSha
+                commitSha: snapshotCommitSha
             });
 
+            if (prev) {
+                replacedFilePaths.push(file.filePath);
+            }
+
             newChunks.push(...fileChunks);
+            nextFilesMap.set(file.filePath, {
+                filePath: file.filePath,
+                contentHash: currentFileHash,
+                chunkCount: fileChunks.length,
+                commitSha: snapshotCommitSha,
+                indexVersion: nextVersion,
+                lastIndexedAt: now
+            });
         }
 
-        const removedFilePaths = Object.keys(previousHashes).filter((fp) => !(fp in nextHashes));
+        // 2b. Preserve previous metadata & vectors for ANY failed, omitted, or truncated-tree files
+        const confirmedDeletedFilePaths = [];
+        for (const [prevPath, prevEntry] of previousFilesMap.entries()) {
+            if (nextFilesMap.has(prevPath)) continue;
 
-        // Phase 3: Batch embedding & Qdrant upsert
+            if (failedSet.has(prevPath)) {
+                // Temporary download failure: KEEP old metadata & vectors!
+                nextFilesMap.set(prevPath, prevEntry);
+                continue;
+            }
+
+            if (treeTruncated || omittedSet.has(prevPath)) {
+                // Truncated tree or omitted by configured file limits: NOT confirmed deleted!
+                nextFilesMap.set(prevPath, prevEntry);
+                continue;
+            }
+
+            if (!discoveredSet.has(prevPath) || skippedSet.has(prevPath)) {
+                // Authoritatively confirmed absent from full tree or newly excluded by policy
+                confirmedDeletedFilePaths.push(prevPath);
+            }
+        }
+
+        // Phase 3: Stage replacement embeddings BEFORE activating or deleting anything
         repo.status = "embedding";
         repo.progressMessage =
             newChunks.length > 0
-                ? `Generating embeddings for ${newChunks.length} changed/new code chunks...`
-                : "Removing outdated chunks...";
+                ? `Staging embeddings for ${newChunks.length} changed/new code chunks...`
+                : confirmedDeletedFilePaths.length > 0
+                ? `Removing ${confirmedDeletedFilePaths.length} deleted file(s)...`
+                : "Verifying repository state...";
         await repo.save();
 
-        const upsertResult = await upsertFn({
+        stagedVersion = nextVersion;
+        const staged = await stageFn({
             userId: repo.userId,
             repositoryId: repo._id,
-            chunks: newChunks,
-            removedFilePaths,
-            changedFilePaths
+            indexVersion: nextVersion,
+            chunks: newChunks
         });
 
-        repo.latestCommitSha = snapshot.latestCommitSha;
-        repo.fileHashes = new Map(Object.entries(nextHashes));
-        repo.indexedFileCount = snapshot.files.length;
-        repo.redactedSecretsCount = totalRedactions;
-        repo.processingErrors = snapshot.errors || [];
-        repo.totalChunkCount =
-            force || Object.keys(previousHashes).length === 0
-                ? upsertResult.upsertedCount
-                : Math.max(
-                      (repo.totalChunkCount || 0) -
-                          removedFilePaths.length +
-                          upsertResult.upsertedCount,
-                      upsertResult.upsertedCount
-                  );
+        // Activate staged points before committing MongoDB metadata
+        if (staged.stagedCount > 0) {
+            await activateFn(repo.userId, repo._id, nextVersion, staged.stagedPointIds);
+            stageActivated = true;
+        }
 
-        repo.status = "completed";
-        repo.progressMessage =
-            snapshot.files.length === 0
-                ? "Indexed repository (no eligible source files found)."
-                : `Indexed ${snapshot.files.length} files (${newChunks.length} new/updated chunks).`;
-        repo.lastIndexedAt = new Date();
+        // Calculate exact repository counts strictly from active file subdocuments
+        const nextIndexedFiles = Array.from(nextFilesMap.values());
+        const exactTotalChunkCount = nextIndexedFiles.reduce(
+            (sum, f) => sum + (Number(f.chunkCount) || 0),
+            0
+        );
+
+        const isPartial = failedSet.size > 0 || treeTruncated;
+
+        repo.indexedFiles = nextIndexedFiles;
+        repo.indexedFileCount = nextIndexedFiles.length;
+        repo.totalChunkCount = exactTotalChunkCount;
+        repo.activeIndexVersion = staged.stagedCount > 0 ? nextVersion : repo.activeIndexVersion;
+        repo.embeddingModel = staged.embeddingModel || repo.embeddingModel;
+        repo.embeddingDimension = staged.embeddingDimension || repo.embeddingDimension;
+        repo.redactedSecretsCount = totalRedactions;
+        repo.failedFilePaths = Array.from(failedSet);
+        repo.processingErrors = snapshot.errors || [];
+        repo.lastIndexedAt = now;
+
+        if (isPartial) {
+            repo.status = "partial";
+            repo.progressMessage =
+                failedSet.size > 0
+                    ? `Partially indexed ${snapshot.files.length} files (${failedSet.size} failed; previous vectors preserved).`
+                    : `Partially indexed ${snapshot.files.length} files (repository tree was truncated).`;
+        } else {
+            repo.status = "completed";
+            repo.lastSuccessfulCommitSha = snapshotCommitSha;
+            repo.lastSuccessfulAt = now;
+            repo.progressMessage =
+                nextIndexedFiles.length === 0
+                    ? "Indexed repository (no eligible source files found)."
+                    : `Indexed ${nextIndexedFiles.length} files (${exactTotalChunkCount} total chunks).`;
+        }
+
         await repo.save();
+
+        // Phase 4: Clean up obsolete vectors ONLY after MongoDB metadata save succeeds
+        let cleanupErrors = [];
+        try {
+            await cleanupFn({
+                userId: repo.userId,
+                repositoryId: repo._id,
+                currentVersion: nextVersion,
+                replacedFilePaths,
+                confirmedDeletedFilePaths
+            });
+        } catch (cleanupErr) {
+            cleanupErrors.push(`Vector cleanup deferred: ${cleanupErr.message}`);
+            repo.processingErrors = [...(repo.processingErrors || []), ...cleanupErrors];
+            await repo.save().catch(() => {});
+        }
 
         return {
             skipped: false,
             unchanged: false,
-            indexedFiles: snapshot.files.length,
-            upsertedChunks: upsertResult.upsertedCount,
-            removedFiles: removedFilePaths.length,
-            redactedSecrets: totalRedactions
+            status: repo.status,
+            indexedFiles: nextIndexedFiles.length,
+            totalChunks: exactTotalChunkCount,
+            upsertedChunks: staged.stagedCount,
+            confirmedDeletedFiles: confirmedDeletedFilePaths.length,
+            failedFiles: failedSet.size,
+            redactedSecrets: totalRedactions,
+            cleanupErrors
         };
     } catch (err) {
+        // Roll back uncommitted staged vectors if activation/save failed (never touch old active vectors!)
+        if (repo && stagedVersion && !stageActivated) {
+            await deleteStagedFn(repo.userId, repo._id, stagedVersion).catch(() => {});
+        }
         if (repo) {
+            // Re-fetch authoritative counts untouched in DB (preserve previous completed/partial metadata)
             repo.status = "failed";
             repo.progressMessage = err.message || "Repository indexing failed.";
             repo.processingErrors = [...(repo.processingErrors || []), err.message];

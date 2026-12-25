@@ -1,22 +1,35 @@
 require("dotenv").config();
-const OpenAI = require("openai");
+const { z } = require("zod");
+const { callGeminiChat, cleanJsonResponse } = require("../utils/geminiClient");
 
-const client = new OpenAI({
-    apiKey: process.env.GEMINI_API_KEY,
-    baseURL: "https://generativelanguage.googleapis.com/v1beta/openai/"
+const AtsResultSchema = z.object({
+    atsScore: z.number().min(0).max(100),
+    matchGrade: z.string().min(1),
+    executiveSummary: z.string().default(""),
+    skillsAnalysis: z.object({
+        matchedTechnicalSkills: z.array(z.string()).default([]),
+        missingTechnicalSkills: z.array(z.string()).default([]),
+        matchedToolsAndFrameworks: z.array(z.string()).default([]),
+        missingToolsAndFrameworks: z.array(z.string()).default([])
+    }).default({
+        matchedTechnicalSkills: [],
+        missingTechnicalSkills: [],
+        matchedToolsAndFrameworks: [],
+        missingToolsAndFrameworks: []
+    }),
+    experienceRelevanceScore: z.number().min(0).max(100),
+    formattingAndKeywords: z.object({
+        atsReadability: z.string().default("Medium"),
+        actionVerbUsage: z.string().default("Average")
+    }).default({ atsReadability: "Medium", actionVerbUsage: "Average" }),
+    actionableRecommendations: z.array(z.string()).default([])
 });
 
 /**
- * Evaluates candidate's resume against a target Job Description (JD) using Gemini
- * Computes ATS match score (0-100), matched/missing keywords, and actionable recommendations.
- * 
- * @param {object} params
- * @param {object} params.parsedData - Structured resume data (skills, experience, projects)
- * @param {string} params.rawText - Full raw resume text
- * @param {string} params.jobDescription - Target company job description
- * @returns {Promise<object>} Structured ATS analysis
+ * Evaluates candidate's resume against a target Job Description (JD) using centralized Gemini config.
+ * Validates output strictly with Zod and never fabricates arbitrary fallback scores like 65.
  */
-async function scoreResumeAgainstJD({ parsedData, rawText, jobDescription }) {
+async function scoreResumeAgainstJD({ parsedData, rawText, jobDescription }, deps = {}) {
     if (!jobDescription || !jobDescription.trim()) {
         throw new Error("Job description is required for ATS scoring");
     }
@@ -62,11 +75,15 @@ ${jobDescription.trim()}
 
 CANDIDATE PARSED SKILLS & PROJECTS:
 """
-${JSON.stringify({
-    skills: parsedData?.skills || {},
-    projects: parsedData?.projects || [],
-    experience: parsedData?.experience || []
-}, null, 2)}
+${JSON.stringify(
+    {
+        skills: parsedData?.skills || {},
+        projects: parsedData?.projects || [],
+        experience: parsedData?.experience || []
+    },
+    null,
+    2
+)}
 """
 
 RAW RESUME EXCERPT:
@@ -75,58 +92,41 @@ ${rawText ? rawText.slice(0, 3000) : "N/A"}
 """
 `;
 
-    const modelsToTry = ["gemini-3.8-flash", "gemini-3.5-flash-lite"];
-    let response = null;
-    let lastError = null;
+    const chatFn = deps.callGeminiChat || callGeminiChat;
+    const response = await chatFn({
+        task: "ats",
+        messages: [
+            { role: "system", content: systemPrompt },
+            { role: "user", content: userPrompt }
+        ],
+        jsonMode: true,
+        temperature: 0.15,
+        maxTokens: 1500
+    });
 
-    for (const modelName of modelsToTry) {
-        try {
-            response = await client.chat.completions.create({
-                model: modelName,
-                messages: [
-                    { role: "system", content: systemPrompt },
-                    { role: "user", content: userPrompt }
-                ],
-                response_format: { type: "json_object" },
-                temperature: 0.15
-            });
-            if (response?.choices?.[0]?.message?.content) {
-                break;
-            }
-        } catch (err) {
-            console.warn(`[ATS Scorer] ${modelName} returned error: ${err.message}. Trying fallback...`);
-            lastError = err;
-            await new Promise(r => setTimeout(r, 1000));
-        }
+    const clean = cleanJsonResponse(response.text);
+    let parsedJson;
+    try {
+        parsedJson = JSON.parse(clean);
+    } catch (err) {
+        throw new Error(`ATS scorer received invalid JSON from Gemini: ${err.message}`);
     }
 
-    if (!response) {
-        throw new Error(`Failed to calculate ATS score: ${lastError?.message || "All models failed"}`);
+    const validated = AtsResultSchema.safeParse(parsedJson);
+    if (!validated.success) {
+        throw new Error(
+            `ATS scorer output failed schema validation: ${validated.error.issues[0]?.message || "invalid fields"}`
+        );
     }
-
-    const raw = response.choices[0].message.content || "{}";
-    const clean = raw.replace(/```json/gi, "").replace(/```/g, "").trim();
-    const parsed = JSON.parse(clean);
 
     return {
-        atsScore: typeof parsed.atsScore === "number" ? Math.min(100, Math.max(0, parsed.atsScore)) : 65,
-        matchGrade: parsed.matchGrade || "Moderate Match",
-        executiveSummary: parsed.executiveSummary || "Candidate has partial alignment with the target role.",
-        skillsAnalysis: {
-            matchedTechnicalSkills: Array.isArray(parsed.skillsAnalysis?.matchedTechnicalSkills) ? parsed.skillsAnalysis.matchedTechnicalSkills : [],
-            missingTechnicalSkills: Array.isArray(parsed.skillsAnalysis?.missingTechnicalSkills) ? parsed.skillsAnalysis.missingTechnicalSkills : [],
-            matchedToolsAndFrameworks: Array.isArray(parsed.skillsAnalysis?.matchedToolsAndFrameworks) ? parsed.skillsAnalysis.matchedToolsAndFrameworks : [],
-            missingToolsAndFrameworks: Array.isArray(parsed.skillsAnalysis?.missingToolsAndFrameworks) ? parsed.skillsAnalysis.missingToolsAndFrameworks : []
-        },
-        experienceRelevanceScore: typeof parsed.experienceRelevanceScore === "number" ? parsed.experienceRelevanceScore : 60,
-        formattingAndKeywords: parsed.formattingAndKeywords || { atsReadability: "High", actionVerbUsage: "Average" },
-        actionableRecommendations: Array.isArray(parsed.actionableRecommendations) ? parsed.actionableRecommendations : [
-            "Highlight core backend frameworks required by the job description.",
-            "Quantify engineering outcomes with measurable performance metrics."
-        ]
+        ...validated.data,
+        atsScore: Math.round(validated.data.atsScore),
+        experienceRelevanceScore: Math.round(validated.data.experienceRelevanceScore)
     };
 }
 
 module.exports = {
-    scoreResumeAgainstJD
+    scoreResumeAgainstJD,
+    AtsResultSchema
 };

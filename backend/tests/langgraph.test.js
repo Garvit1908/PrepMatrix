@@ -7,7 +7,7 @@ const {
     isQuestionTooSimilar
 } = require("../services/interviewGraph.service");
 
-test("compiled 6-node LangGraph runs end-to-end with interrupt/resume and generates report", async () => {
+test("compiled 7-node LangGraph runs end-to-end with interrupt/resume and generates report", async () => {
     const checkpointer = new MemorySaver();
     let questionCounter = 0;
 

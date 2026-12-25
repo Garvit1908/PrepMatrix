@@ -40,5 +40,7 @@ const GraphCheckpointSchema = new mongoose.Schema(
 );
 
 GraphCheckpointSchema.index({ threadId: 1, checkpointNs: 1, checkpointId: 1 }, { unique: true });
+// Matches MongoCheckpointSaver.getTuple() sort order for fast latest checkpoint lookup
+GraphCheckpointSchema.index({ threadId: 1, checkpointNs: 1, createdAt: -1, _id: -1 });
 
 module.exports = mongoose.model("GraphCheckpoint", GraphCheckpointSchema);

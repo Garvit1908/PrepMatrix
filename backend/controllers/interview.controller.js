@@ -1,3 +1,4 @@
+const crypto = require("crypto");
 const mongoose = require("mongoose");
 const { z } = require("zod");
 const Interview = require("../models/interview.model");
@@ -10,6 +11,10 @@ const {
     getDefaultCheckpointer
 } = require("../services/interviewGraph.service");
 const { evaluateAnswer } = require("../services/starEvaluator.service");
+const { parsePaginationParams, buildCursorQuery, formatCursorPage } = require("../utils/pagination");
+
+const LOCK_LEASE_MS = Math.max(Number(process.env.INTERVIEW_LOCK_LEASE_MS) || 60000, 10000);
+const LOCK_RENEW_INTERVAL_MS = Math.max(Math.floor(LOCK_LEASE_MS / 3), 3000);
 
 const startInterviewSchema = z.object({
     resumeId: z.string().optional().nullable(),
@@ -23,14 +28,17 @@ const startInterviewSchema = z.object({
 const submitAnswerSchema = z.object({
     interviewId: z.string().min(1),
     answer: z.string().trim().min(1, "Non-empty answer is required").max(8000),
-    turnNumber: z.coerce.number().int().min(1).optional()
+    turnNumber: z.coerce.number().int().min(1, "Explicit turnNumber is required"),
+    requestId: z.string().trim().max(100).optional()
 });
 
 function recomputeFinalReport(interview) {
-    const completed = interview.turns.filter(
+    const completed = (interview.turns || []).filter(
         (t) => t.evaluationStatus === "completed" && typeof t.evaluation?.overallScore === "number"
     );
-    const incompleteEvaluations = interview.turns.filter((t) => t.evaluationStatus === "incomplete").length;
+    const incompleteEvaluations = (interview.turns || []).filter(
+        (t) => t.evaluationStatus === "incomplete"
+    ).length;
 
     const averageScore =
         completed.length > 0
@@ -78,9 +86,69 @@ function recomputeFinalReport(interview) {
     };
 }
 
+function serializeSourceFiles(refs = []) {
+    return refs.map((r) => ({
+        repositoryName: r.repositoryName,
+        projectName: r.projectName,
+        filePath: r.filePath,
+        functionName: r.functionName,
+        startLine: r.startLine,
+        endLine: r.endLine,
+        commitSha: r.commitSha || "",
+        url: r.url || ""
+    }));
+}
+
+function makeSubmissionKey(turnNumber, answer, requestId = "") {
+    if (requestId) return `req:${turnNumber}:${requestId}`;
+    return `ans:${turnNumber}:${crypto.createHash("sha256").update(answer).digest("hex").slice(0, 24)}`;
+}
+
+async function releaseLockIfOwned(InterviewModel, interviewId, userId, lockId) {
+    if (!lockId) return;
+    await InterviewModel.findOneAndUpdate(
+        { _id: interviewId, userId, lockId },
+        {
+            $set: {
+                pendingTurnLock: null,
+                lockId: null,
+                lockedAt: null,
+                lockExpiresAt: null,
+                requestId: null
+            }
+        }
+    ).catch(() => {});
+}
+
+/**
+ * Inspects persisted LangGraph checkpoint state before re-running after an expired lock.
+ * Avoids re-invoking evaluation or duplicating questions if the crashed worker already saved progress.
+ */
+async function inspectCheckpointProgress(checkpointer, threadId, targetTurnNumber) {
+    try {
+        const tuple = await checkpointer.getTuple({ configurable: { thread_id: String(threadId) } });
+        const values = tuple?.checkpoint?.channel_values || {};
+        const ckptTurnCount = Number(values.turnCount) || 0;
+        const alreadyAdvanced = ckptTurnCount > targetTurnNumber;
+        const alreadyFinished = Boolean(values.finalReport);
+        const evalRecord = Array.isArray(values.evaluations)
+            ? values.evaluations.find((e) => e?.turn === targetTurnNumber)
+            : null;
+        return {
+            found: Boolean(tuple),
+            alreadyAdvanced,
+            alreadyFinished,
+            evalRecord,
+            values
+        };
+    } catch {
+        return { found: false, alreadyAdvanced: false, alreadyFinished: false, evalRecord: null, values: {} };
+    }
+}
+
 /**
  * POST /api/v1/interview/start
- * Executes the compiled 6-node LangGraph (Nodes 1 -> 2 -> 3) and pauses via MongoDB checkpoint.
+ * Executes the compiled 7-node LangGraph (nodes 1 -> 2 -> 3 -> 4 interrupt gate).
  */
 const startInterview = async (req, res) => {
     try {
@@ -102,7 +170,6 @@ const startInterview = async (req, res) => {
             maxTurns
         } = parsed.data;
 
-        // 1. Validate repositories (if provided) and enforce ownership
         let validRepos = [];
         if (repositoryIds.length > 0) {
             for (const id of repositoryIds) {
@@ -114,7 +181,7 @@ const startInterview = async (req, res) => {
                 _id: { $in: repositoryIds },
                 userId
             })
-                .select("_id name owner status latestCommitSha")
+                .select("_id name owner status latestCommitSha indexedFileCount totalChunkCount")
                 .lean();
 
             if (validRepos.length !== new Set(repositoryIds).size) {
@@ -132,7 +199,6 @@ const startInterview = async (req, res) => {
             });
         }
 
-        // 2. Locate candidate's resume (optional in pure GitHub mode)
         let resume = null;
         if (resumeId) {
             if (!mongoose.isValidObjectId(resumeId)) {
@@ -143,7 +209,7 @@ const startInterview = async (req, res) => {
                 return res.status(404).json({ success: false, message: "Resume not found." });
             }
         } else if (interviewMode !== "github") {
-            resume = await Resume.findOne({ userId }).sort({ createdAt: -1 });
+            resume = await Resume.findOne({ userId }).sort({ createdAt: -1, _id: -1 });
         }
 
         if (interviewMode === "resume" && !resume) {
@@ -153,14 +219,12 @@ const startInterview = async (req, res) => {
             });
         }
 
-        // Ensure resume chunks are indexed with userId metadata when resume is present
         if (resume) {
             await indexResumeProjects(resume._id, resume.parsedData, resume.rawText, userId);
         }
 
         const candidateName = req.user.username || resume?.parsedData?.personalInfo?.name || "Candidate";
 
-        // 3. Create session document first so its _id becomes the isolated LangGraph thread_id
         const interview = await Interview.create({
             userId,
             resumeId: resume?._id || null,
@@ -175,7 +239,6 @@ const startInterview = async (req, res) => {
         });
 
         try {
-            // 4. Execute compiled LangGraph (Nodes 1 -> 2 -> 3 -> interrupt)
             const graphRun = await startInterviewGraph({
                 threadId: interview._id.toString(),
                 initialState: {
@@ -197,14 +260,15 @@ const startInterview = async (req, res) => {
                 throw new Error("Interview graph did not produce an initial question.");
             }
 
-            interview.contextSourcesUsed = [qPayload.contextSource || "resume"];
+            const contextSource = qPayload.contextSource || (interviewMode === "github" ? "unavailable" : "resume");
+            interview.contextSourcesUsed = [contextSource];
             interview.tokenUsage = graphRun.state?.tokenUsage || interview.tokenUsage;
             interview.turns.push({
                 turnNumber: 1,
                 topicOrProject: qPayload.topicOrProject || targetRole,
                 questionType: qPayload.questionType || "technical",
                 difficulty: qPayload.difficulty || difficulty,
-                contextSource: qPayload.contextSource || "resume",
+                contextSource,
                 retrievedContext: graphRun.state?.retrievedContext || "",
                 sourceReferences: qPayload.sourceReferences || [],
                 question: qPayload.question,
@@ -226,22 +290,14 @@ const startInterview = async (req, res) => {
                     maxTurns: interview.maxTurns,
                     topicOrProject: qPayload.topicOrProject,
                     questionType: qPayload.questionType || "technical",
-                    contextSource: qPayload.contextSource || "resume",
-                    sourceFiles: (qPayload.sourceReferences || []).map((r) => ({
-                        repositoryName: r.repositoryName,
-                        projectName: r.projectName,
-                        filePath: r.filePath,
-                        functionName: r.functionName,
-                        startLine: r.startLine,
-                        endLine: r.endLine,
-                        commitSha: r.commitSha || "",
-                        url: r.url || ""
-                    })),
+                    contextSource,
+                    sourceFiles: serializeSourceFiles(qPayload.sourceReferences || []),
                     question: qPayload.question
                 }
             });
         } catch (graphErr) {
             await Interview.findByIdAndDelete(interview._id).catch(() => {});
+            await getDefaultCheckpointer().deleteThread(interview._id.toString()).catch(() => {});
             throw graphErr;
         }
     } catch (error) {
@@ -258,51 +314,88 @@ const startInterview = async (req, res) => {
 
 /**
  * POST /api/v1/interview/submit-answer
- * Uses an atomic lock to prevent duplicate submissions from advancing multiple turns.
- * Resumes the paused compiled LangGraph via `Command({ resume: answer })`.
+ * Uses a lease-based atomic lock (`lockId` + `lockedAt` + `lockExpiresAt`) with periodic
+ * heartbeat renewal, conditional release, and checkpoint recovery for expired locks.
  */
-const submitAnswer = async (req, res) => {
+const submitAnswer = async (req, res, deps = {}) => {
+    const InterviewModel = deps.InterviewModel || Interview;
+    const resumeFn = deps.resumeInterviewGraph || resumeInterviewGraph;
+    const checkpointer = deps.checkpointer || getDefaultCheckpointer();
+    const leaseMs = deps.leaseMs || LOCK_LEASE_MS;
+
     let lockedInterviewId = null;
+    let activeLockId = null;
+    let heartbeat = null;
+
     try {
         const userId = req.user.id;
         const parsed = submitAnswerSchema.safeParse(req.body || {});
         if (!parsed.success) {
             return res.status(400).json({
                 success: false,
-                message: parsed.error.issues[0]?.message || "interviewId and non-empty answer are required."
+                message:
+                    parsed.error.issues[0]?.message ||
+                    "interviewId, turnNumber, and non-empty answer are required."
             });
         }
 
-        const { interviewId, answer, turnNumber: requestedTurnNumber } = parsed.data;
+        const { interviewId, answer, turnNumber: requestedTurnNumber, requestId = "" } = parsed.data;
         if (!mongoose.isValidObjectId(interviewId)) {
             return res.status(400).json({ success: false, message: "Invalid interviewId" });
         }
 
-        // Atomic duplicate-submission guard
-        const existing = await Interview.findOne({ _id: interviewId, userId });
+        const existing = await InterviewModel.findOne({ _id: interviewId, userId });
         if (!existing) {
             return res.status(404).json({ success: false, message: "Interview session not found." });
         }
+
+        const submissionKey = makeSubmissionKey(requestedTurnNumber, answer, requestId);
+
         if (existing.status === "completed") {
-            return res.status(400).json({ success: false, message: "This interview session is already completed." });
-        }
-        if (requestedTurnNumber !== undefined && requestedTurnNumber !== existing.currentTurnIndex) {
             return res.status(409).json({
                 success: false,
-                message: `Duplicate or stale submission for turn ${requestedTurnNumber}; active turn is ${existing.currentTurnIndex}.`
+                message: "This interview session is already completed.",
+                duplicate: existing.lastSubmissionKey === submissionKey
             });
         }
 
-        const turnNumber = existing.currentTurnIndex;
-        const locked = await Interview.findOneAndUpdate(
+        if (requestedTurnNumber !== existing.currentTurnIndex) {
+            return res.status(409).json({
+                success: false,
+                message: `Duplicate or stale submission for turn ${requestedTurnNumber}; active turn is ${existing.currentTurnIndex}.`,
+                duplicate: existing.lastSubmissionKey === submissionKey
+            });
+        }
+
+        const now = new Date();
+        const lockId = crypto.randomUUID();
+        const expiresAt = new Date(now.getTime() + leaseMs);
+        const recoveringExpiredLock =
+            existing.pendingTurnLock !== null &&
+            existing.lockExpiresAt &&
+            new Date(existing.lockExpiresAt) <= now;
+
+        // Atomic lease acquisition: acquires if unlocked OR if prior worker's lease expired
+        const locked = await InterviewModel.findOneAndUpdate(
             {
                 _id: interviewId,
                 userId,
                 status: "in_progress",
-                currentTurnIndex: turnNumber,
-                pendingTurnLock: null
+                currentTurnIndex: requestedTurnNumber,
+                $or: [
+                    { pendingTurnLock: null },
+                    { lockExpiresAt: { $lte: now } }
+                ]
             },
-            { $set: { pendingTurnLock: turnNumber } },
+            {
+                $set: {
+                    pendingTurnLock: requestedTurnNumber,
+                    lockId,
+                    lockedAt: now,
+                    lockExpiresAt: expiresAt,
+                    requestId: requestId || lockId
+                }
+            },
             { new: true }
         );
 
@@ -312,46 +405,147 @@ const submitAnswer = async (req, res) => {
                 message: "An answer for this question is already being processed. Please wait."
             });
         }
-        lockedInterviewId = locked._id;
 
-        const currentTurn = locked.turns[turnNumber - 1];
+        lockedInterviewId = locked._id;
+        activeLockId = lockId;
+
+        // Periodic lease renewal during long-running Gemini evaluations (only if we still own lockId)
+        heartbeat = setInterval(() => {
+            InterviewModel.findOneAndUpdate(
+                { _id: lockedInterviewId, userId, lockId: activeLockId },
+                { $set: { lockExpiresAt: new Date(Date.now() + leaseMs) } }
+            ).catch(() => {});
+        }, Math.min(LOCK_RENEW_INTERVAL_MS, Math.max(Math.floor(leaseMs / 2), 1000)));
+        if (typeof heartbeat.unref === "function") heartbeat.unref();
+
+        const currentTurn = locked.turns[requestedTurnNumber - 1];
         if (!currentTurn) {
             throw new Error("Invalid interview turn state.");
         }
 
-        // Resume compiled LangGraph from MongoDB checkpoint
-        const graphRun = await resumeInterviewGraph({
-            threadId: locked._id.toString(),
-            answer
-        });
+        let graphRun = null;
+        if (recoveringExpiredLock) {
+            const ckpt = await inspectCheckpointProgress(
+                checkpointer,
+                locked._id.toString(),
+                requestedTurnNumber
+            );
+            if (ckpt.alreadyFinished || ckpt.alreadyAdvanced) {
+                // Recover directly from persisted checkpoint — do NOT re-run Gemini!
+                graphRun = {
+                    isFinished: ckpt.alreadyFinished,
+                    state: {
+                        ...ckpt.values,
+                        latestEvaluation: ckpt.evalRecord?.evaluation || ckpt.values.latestEvaluation || null,
+                        latestEvaluationStatus: ckpt.evalRecord?.status || ckpt.values.latestEvaluationStatus || "completed",
+                        latestEvaluationError: ckpt.values.latestEvaluationError || ""
+                    },
+                    interrupt: ckpt.alreadyFinished
+                        ? null
+                        : {
+                              turnNumber: ckpt.values.turnCount,
+                              question: ckpt.values.currentQuestion,
+                              topicOrProject: ckpt.values.currentTopic,
+                              questionType: ckpt.values.questionType,
+                              difficulty: ckpt.values.difficulty,
+                              contextSource: ckpt.values.contextSourceUsed,
+                              sourceReferences: ckpt.values.sourceReferences || []
+                          }
+                };
+            }
+        }
+
+        if (!graphRun) {
+            graphRun = await resumeFn({
+                threadId: locked._id.toString(),
+                answer,
+                checkpointer
+            });
+        }
 
         const latestEval = graphRun.state?.latestEvaluation || null;
         const latestStatus = graphRun.state?.latestEvaluationStatus || "completed";
         const latestError = graphRun.state?.latestEvaluationError || "";
 
-        currentTurn.userAnswer = answer;
-        currentTurn.evaluationStatus = latestStatus;
-        currentTurn.evaluationError = latestError;
-        if (latestEval) {
-            currentTurn.evaluation = latestEval;
-            currentTurn.evaluatedAt = new Date();
-        }
+        const updatedTurns = locked.turns.map((t, idx) => {
+            const obj = typeof t.toObject === "function" ? t.toObject() : { ...t };
+            if (idx === requestedTurnNumber - 1) {
+                obj.userAnswer = answer;
+                obj.evaluationStatus = latestStatus;
+                obj.evaluationError = latestError;
+                if (latestEval) {
+                    obj.evaluation = latestEval;
+                    obj.evaluatedAt = new Date();
+                }
+            }
+            return obj;
+        });
 
-        if (graphRun.state?.contextSourcesUsed) {
-            locked.contextSourcesUsed = Array.from(
-                new Set([...(locked.contextSourcesUsed || []), ...graphRun.state.contextSourcesUsed])
-            );
-        }
-        if (graphRun.state?.tokenUsage) {
-            locked.tokenUsage = graphRun.state.tokenUsage;
-        }
-        locked.pendingTurnLock = null;
+        const mergedSources = graphRun.state?.contextSourcesUsed
+            ? Array.from(new Set([...(locked.contextSourcesUsed || []), ...graphRun.state.contextSourcesUsed]))
+            : locked.contextSourcesUsed || [];
+
+        const updateSet = {
+            turns: updatedTurns,
+            contextSourcesUsed: mergedSources,
+            tokenUsage: graphRun.state?.tokenUsage || locked.tokenUsage,
+            lastSubmissionKey: submissionKey,
+            pendingTurnLock: null,
+            lockId: null,
+            lockedAt: null,
+            lockExpiresAt: null,
+            requestId: null
+        };
+
+        let nextPayload = null;
+        let finalReport = null;
 
         if (graphRun.isFinished) {
-            locked.status = "completed";
-            locked.finalReport = graphRun.state?.finalReport || recomputeFinalReport(locked);
-            await locked.save();
+            finalReport =
+                graphRun.state?.finalReport ||
+                recomputeFinalReport({ turns: updatedTurns, contextSourcesUsed: mergedSources });
+            updateSet.status = "completed";
+            updateSet.finalReport = finalReport;
+        } else {
+            nextPayload = graphRun.interrupt;
+            const nextTurnNumber = requestedTurnNumber + 1;
+            updateSet.currentTurnIndex = nextTurnNumber;
+            updateSet.turns = [
+                ...updatedTurns,
+                {
+                    turnNumber: nextTurnNumber,
+                    topicOrProject: nextPayload?.topicOrProject || locked.targetRole,
+                    questionType: nextPayload?.questionType || "technical",
+                    difficulty: nextPayload?.difficulty || locked.difficulty,
+                    contextSource: nextPayload?.contextSource || "resume",
+                    retrievedContext: graphRun.state?.retrievedContext || "",
+                    sourceReferences: nextPayload?.sourceReferences || [],
+                    question: nextPayload?.question || "",
+                    userAnswer: "",
+                    evaluationStatus: "pending"
+                }
+            ];
+        }
 
+        // Conditional final persistence: refuse to commit if our lease was superseded by a newer worker
+        const committed = await InterviewModel.findOneAndUpdate(
+            { _id: locked._id, userId, lockId: activeLockId },
+            { $set: updateSet },
+            { new: true }
+        );
+
+        if (!committed) {
+            return res.status(409).json({
+                success: false,
+                message: "Processing lease expired and was superseded by a newer request."
+            });
+        }
+
+        // Mark lock released so catch never touches anything
+        activeLockId = null;
+
+        if (graphRun.isFinished) {
+            await checkpointer.pruneThreadCheckpoints?.(locked._id.toString(), 2).catch(() => {});
             return res.status(200).json({
                 success: true,
                 message: "Interview completed!",
@@ -359,8 +553,8 @@ const submitAnswer = async (req, res) => {
                 evaluationStatus: latestStatus,
                 evaluationError: latestError,
                 latestEvaluation: latestEval,
-                finalReport: locked.finalReport,
-                turns: locked.turns.map((t) => ({
+                finalReport,
+                turns: committed.turns.map((t) => ({
                     turnNumber: t.turnNumber,
                     topicOrProject: t.topicOrProject,
                     questionType: t.questionType,
@@ -376,22 +570,6 @@ const submitAnswer = async (req, res) => {
             });
         }
 
-        const nextPayload = graphRun.interrupt;
-        locked.currentTurnIndex += 1;
-        locked.turns.push({
-            turnNumber: locked.currentTurnIndex,
-            topicOrProject: nextPayload?.topicOrProject || locked.targetRole,
-            questionType: nextPayload?.questionType || "technical",
-            difficulty: nextPayload?.difficulty || locked.difficulty,
-            contextSource: nextPayload?.contextSource || "resume",
-            retrievedContext: graphRun.state?.retrievedContext || "",
-            sourceReferences: nextPayload?.sourceReferences || [],
-            question: nextPayload?.question || "",
-            userAnswer: "",
-            evaluationStatus: "pending"
-        });
-        await locked.save();
-
         return res.status(200).json({
             success: true,
             message:
@@ -403,30 +581,19 @@ const submitAnswer = async (req, res) => {
             evaluationError: latestError,
             latestEvaluation: latestEval,
             nextQuestion: {
-                turnNumber: locked.currentTurnIndex,
-                maxTurns: locked.maxTurns,
+                turnNumber: committed.currentTurnIndex,
+                maxTurns: committed.maxTurns,
                 topicOrProject: nextPayload?.topicOrProject,
                 questionType: nextPayload?.questionType || "technical",
-                difficulty: nextPayload?.difficulty || locked.difficulty,
+                difficulty: nextPayload?.difficulty || committed.difficulty,
                 contextSource: nextPayload?.contextSource || "resume",
-                sourceFiles: (nextPayload?.sourceReferences || []).map((r) => ({
-                    repositoryName: r.repositoryName,
-                    projectName: r.projectName,
-                    filePath: r.filePath,
-                    functionName: r.functionName,
-                    startLine: r.startLine,
-                    endLine: r.endLine,
-                    commitSha: r.commitSha || "",
-                    url: r.url || ""
-                })),
+                sourceFiles: serializeSourceFiles(nextPayload?.sourceReferences || []),
                 question: nextPayload?.question || ""
             }
         });
     } catch (error) {
-        if (lockedInterviewId) {
-            await Interview.findByIdAndUpdate(lockedInterviewId, {
-                $set: { pendingTurnLock: null }
-            }).catch(() => {});
+        if (lockedInterviewId && activeLockId) {
+            await releaseLockIfOwned(InterviewModel, lockedInterviewId, req.user.id, activeLockId);
         }
         console.error("Submit Answer Error:", error);
         return res.status(500).json({
@@ -436,12 +603,13 @@ const submitAnswer = async (req, res) => {
                     ? "Failed to process answer"
                     : error.message || "Failed to process answer"
         });
+    } finally {
+        if (heartbeat) clearInterval(heartbeat);
     }
 };
 
 /**
  * POST /api/v1/interview/:id/retry-evaluation
- * Controlled retry for any turn whose AI evaluation failed and was marked `incomplete`.
  */
 const retryEvaluation = async (req, res) => {
     try {
@@ -509,25 +677,27 @@ const retryEvaluation = async (req, res) => {
  */
 const getInterviewSession = async (req, res) => {
     try {
+        if (!mongoose.isValidObjectId(req.params.id)) {
+            return res.status(400).json({ success: false, message: "Invalid interview ID." });
+        }
         const userId = req.user.id;
         const interview = await Interview.findOne({ _id: req.params.id, userId })
             .populate("resumeId", "filename parsedData.skills createdAt")
-            .populate("repositoryIds", "name owner repositoryUrl languages status latestCommitSha");
+            .populate("repositoryIds", "name owner repositoryUrl languages status latestCommitSha")
+            .lean();
 
         if (!interview) {
             return res.status(404).json({ success: false, message: "Interview session not found." });
         }
 
-        // Hide idealAnswer for any unanswered turn
-        const safeObj = interview.toObject();
-        safeObj.turns = (safeObj.turns || []).map((t) => {
+        interview.turns = (interview.turns || []).map((t) => {
             if (!t.userAnswer && t.evaluation) {
                 return { ...t, evaluation: { ...t.evaluation, idealAnswer: "" } };
             }
             return t;
         });
 
-        return res.status(200).json({ success: true, interview: safeObj });
+        return res.status(200).json({ success: true, interview });
     } catch (error) {
         console.error("Get Interview Session Error:", error);
         return res.status(500).json({
@@ -541,19 +711,28 @@ const getInterviewSession = async (req, res) => {
 };
 
 /**
- * GET /api/v1/interview/my-interviews
+ * GET /api/v1/interview/my-interviews (supports backward-compatible cursor pagination)
  */
 const getMyInterviews = async (req, res) => {
     try {
         const userId = req.user.id;
-        const interviews = await Interview.find({ userId })
+        const { limit, cursor } = parsePaginationParams(req.query, { defaultLimit: 30, maxLimit: 100 });
+        const query = { userId, ...buildCursorQuery(cursor) };
+
+        const rows = await Interview.find(query)
             .select("targetRole interviewMode difficulty contextSourcesUsed status currentTurnIndex maxTurns finalReport createdAt updatedAt")
-            .sort({ createdAt: -1 });
+            .sort({ createdAt: -1, _id: -1 })
+            .limit(limit + 1)
+            .lean();
+
+        const page = formatCursorPage(rows, limit);
 
         return res.status(200).json({
             success: true,
-            count: interviews.length,
-            interviews
+            count: page.items.length,
+            interviews: page.items,
+            nextCursor: page.nextCursor,
+            hasMore: page.hasMore
         });
     } catch (error) {
         console.error("Get My Interviews Error:", error);
@@ -566,6 +745,9 @@ const getMyInterviews = async (req, res) => {
  */
 const deleteInterview = async (req, res) => {
     try {
+        if (!mongoose.isValidObjectId(req.params.id)) {
+            return res.status(400).json({ success: false, message: "Invalid interview ID." });
+        }
         const userId = req.user.id;
         const result = await Interview.findOneAndDelete({ _id: req.params.id, userId });
 
@@ -573,7 +755,6 @@ const deleteInterview = async (req, res) => {
             return res.status(404).json({ success: false, message: "Interview session not found" });
         }
 
-        // Clean up persisted LangGraph checkpoints for this session
         await getDefaultCheckpointer().deleteThread(result._id.toString()).catch(() => {});
 
         return res.status(200).json({
@@ -592,5 +773,8 @@ module.exports = {
     retryEvaluation,
     getInterviewSession,
     getMyInterviews,
-    deleteInterview
+    deleteInterview,
+    releaseLockIfOwned,
+    inspectCheckpointProgress,
+    recomputeFinalReport
 };
